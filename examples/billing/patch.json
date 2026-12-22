@@ -1,0 +1,16 @@
+{
+  "schema": 1,
+  "base": "eddea67acf2e88a95d1d54a3578aa0784c438709e9154a2d6bfd62cd85da9a62",
+  "add_rules": [
+    {
+      "id": "verify-money-contract",
+      "when": {"changed_paths": ["packages/money/**"]},
+      "before": "finish",
+      "actions": [
+        {"check": "web.money_contract"},
+        {"check": "worker.invoice_contract"}
+      ],
+      "on_failure": {"return_to": "repair", "max_retries": 1, "exhausted": "report_blocked"}
+    }
+  ]
+}

@@ -1,0 +1,4 @@
+{
+  "web.money_contract": ["python3", "-B", "-m", "unittest", "checks.contracts.WebMoneyContract"],
+  "worker.invoice_contract": ["python3", "-B", "-m", "unittest", "checks.contracts.WorkerInvoiceContract"]
+}

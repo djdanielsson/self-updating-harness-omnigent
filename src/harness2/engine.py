@@ -1,0 +1,351 @@
+"""Validate and evaluate versioned rules against an operator-owned check catalog."""
+
+import json
+import os
+import re
+import signal
+import subprocess
+from copy import deepcopy
+from fnmatch import fnmatchcase
+from hashlib import sha256
+from pathlib import Path
+from tempfile import TemporaryFile
+from time import monotonic
+
+_RULE_ID = re.compile(r"[a-z][a-z0-9]*(?:-[a-z0-9]+)*")
+_CHECK_ID = re.compile(r"[a-z][a-z0-9_-]*(?:\.[a-z][a-z0-9_-]*)*")
+_DIGEST = re.compile(r"[0-9a-f]{64}")
+
+MAX_RULES = 32
+MAX_ADDITIONS = 8
+MAX_PATTERNS = 8
+MAX_ACTIONS = 8
+MAX_CHECKS = 32
+MAX_CATALOG = 128
+MAX_PATHS = 10_000
+MAX_PATH_LENGTH = 4096
+MAX_STATUS_BYTES = 4 * 1024 * 1024
+GIT_TIMEOUT = 10
+CHECK_TIMEOUT = 30
+PLAN_TIMEOUT = 120
+
+
+def baseline() -> dict:
+    return {"schema": 1, "rules": []}
+
+
+def digest(spec: dict) -> str:
+    """Hash compact JSON with sorted object keys and default ASCII escaping."""
+    if not isinstance(spec, dict):
+        raise ValueError("the spec must be a JSON object")  # noqa: TRY004
+    try:
+        canonical = json.dumps(
+            spec, sort_keys=True, separators=(",", ":"), allow_nan=False
+        )
+    except (TypeError, ValueError, RecursionError) as exc:
+        raise ValueError("the spec cannot be encoded as canonical JSON") from exc
+    return sha256(canonical.encode("ascii")).hexdigest()
+
+
+def _fields(value: object, expected: set[str], label: str) -> None:
+    if not isinstance(value, dict) or value.keys() != expected:
+        raise ValueError(f"{label} must contain exactly {', '.join(sorted(expected))}")
+
+
+def _schema(value: object) -> None:
+    if type(value) is not int or value != 1:
+        raise ValueError("schema must be the integer 1")
+
+
+def _identifier(value: object, pattern: re.Pattern, label: str) -> None:
+    if (
+        not isinstance(value, str)
+        or len(value) > 64
+        or pattern.fullmatch(value) is None
+    ):
+        raise ValueError(f"invalid {label}")
+
+
+def _list(value: object, maximum: int, label: str, *, minimum: int = 1) -> None:
+    if not isinstance(value, list) or not minimum <= len(value) <= maximum:
+        raise ValueError(f"{label} must be a list with {minimum} to {maximum} entries")
+
+
+def _validate_utf8(value: str, label: str) -> None:
+    try:
+        value.encode("utf-8")
+    except UnicodeEncodeError as exc:
+        raise ValueError(f"{label} must be valid UTF-8") from exc
+
+
+def _relative_parts(value: object, maximum: int, label: str) -> list[str]:
+    if not isinstance(value, str) or len(value) > maximum or "\0" in value:
+        raise ValueError(f"invalid {label}")
+    _validate_utf8(value, label)
+    parts = value.split("/")
+    if any(part in ("", ".", "..") for part in parts):
+        raise ValueError(f"{label} must be a normalized relative POSIX path")
+    return parts
+
+
+def _validate_pattern(value: object) -> None:
+    parts = _relative_parts(value, 256, "changed_paths pattern")
+    if (
+        len(parts) > 32
+        or any(char in value for char in "\\:[]")
+        or any(ord(char) < 32 or 127 <= ord(char) <= 159 for char in value)
+        or any("**" in part and part != "**" for part in parts)
+    ):
+        raise ValueError("invalid changed_paths glob")
+
+
+def validate_spec(spec: dict, allowed_checks: set[str]) -> None:
+    """Validate an entire snapshot before it can be pinned, patched or planned."""
+    if (
+        not isinstance(allowed_checks, (set, frozenset))
+        or len(allowed_checks) > MAX_CATALOG
+    ):
+        raise ValueError(
+            f"allowed_checks must be a set of at most {MAX_CATALOG} check IDs"
+        )
+    for name in allowed_checks:
+        _identifier(name, _CHECK_ID, "check ID")
+    _fields(spec, {"schema", "rules"}, "spec")
+    _schema(spec["schema"])
+    _list(spec["rules"], MAX_RULES, "rules", minimum=0)
+    rule_ids = set()
+    retry_by_check = {}
+    for rule in spec["rules"]:
+        _fields(rule, {"id", "when", "before", "actions", "on_failure"}, "rule")
+        rule_id = rule["id"]
+        _identifier(rule_id, _RULE_ID, "rule ID")
+        if rule_id in rule_ids:
+            raise ValueError(f"duplicate rule ID: {rule_id}")
+        rule_ids.add(rule_id)
+        if rule["before"] != "finish":
+            raise ValueError("before must be 'finish'")
+        _fields(rule["when"], {"changed_paths"}, "when")
+        patterns = rule["when"]["changed_paths"]
+        _list(patterns, MAX_PATTERNS, "changed_paths patterns")
+        for pattern in patterns:
+            _validate_pattern(pattern)
+        if len(set(patterns)) != len(patterns):
+            raise ValueError(f"duplicate changed_paths pattern in rule: {rule_id}")
+        failure = rule["on_failure"]
+        _fields(failure, {"return_to", "max_retries", "exhausted"}, "on_failure")
+        if failure["return_to"] != "repair" or failure["exhausted"] != "report_blocked":
+            raise ValueError(
+                "on_failure must route to repair and report blocked when exhausted"
+            )
+        retries = failure["max_retries"]
+        if type(retries) is not int or retries not in (0, 1):
+            raise ValueError("max_retries must be the integer 0 or 1")
+        _list(rule["actions"], MAX_ACTIONS, "actions")
+        names = set()
+        for action in rule["actions"]:
+            _fields(action, {"check"}, "action")
+            name = action["check"]
+            _identifier(name, _CHECK_ID, "check ID")
+            if name not in allowed_checks:
+                raise ValueError(f"unknown check: {name}")
+            if name in names:
+                raise ValueError(f"duplicate action in rule {rule_id}: {name}")
+            if retry_by_check.setdefault(name, retries) != retries:
+                raise ValueError(f"conflicting retry limits for check: {name}")
+            names.add(name)
+        if len(retry_by_check) > MAX_CHECKS:
+            raise ValueError(
+                f"the spec may refer to at most {MAX_CHECKS} distinct checks"
+            )
+
+
+def apply_patch(spec: dict, patch: dict, allowed_checks: set[str]) -> dict:
+    """Apply an append-only patch to its exact validated base."""
+    validate_spec(spec, allowed_checks)
+    _fields(patch, {"schema", "base", "add_rules"}, "patch")
+    _schema(patch["schema"])
+    base = patch["base"]
+    if not isinstance(base, str) or _DIGEST.fullmatch(base) is None:
+        raise ValueError("base must be a lowercase SHA-256 hex digest")
+    if base != digest(spec):
+        raise ValueError("patch base is stale")
+    _list(patch["add_rules"], MAX_ADDITIONS, "add_rules")
+    updated = {"schema": 1, "rules": spec["rules"] + patch["add_rules"]}
+    validate_spec(updated, allowed_checks)
+    return deepcopy(updated)
+
+
+def _glob_matches(pattern: list[str], path: list[str]) -> bool:
+    pattern_index = 0
+    path_index = 0
+    recursive_index = None
+    recursive_end = 0
+    while path_index < len(path):
+        if pattern_index < len(pattern):
+            part = pattern[pattern_index]
+            if part == "**":
+                if pattern_index == len(pattern) - 1:
+                    return True
+                recursive_index = pattern_index
+                recursive_end = path_index
+                pattern_index += 1
+                continue
+            if fnmatchcase(path[path_index], part):
+                pattern_index += 1
+                path_index += 1
+                continue
+        if recursive_index is None:
+            return False
+        # Let the last ** consume one more path component before trying its suffix again.
+        recursive_end += 1
+        path_index = recursive_end
+        pattern_index = recursive_index + 1
+    return all(part == "**" for part in pattern[pattern_index:])
+
+
+def plan(spec: dict, changed_paths: list[str], allowed_checks: set[str]) -> list[str]:
+    """Return matched check IDs in their first occurrence order."""
+    validate_spec(spec, allowed_checks)
+    _list(changed_paths, MAX_PATHS, "changed paths", minimum=0)
+    paths = [
+        _relative_parts(path, MAX_PATH_LENGTH, "changed path") for path in changed_paths
+    ]
+    checks = {}
+    for rule in spec["rules"]:
+        patterns = [pattern.split("/") for pattern in rule["when"]["changed_paths"]]
+        if any(_glob_matches(pattern, path) for pattern in patterns for path in paths):
+            for action in rule["actions"]:
+                checks[action["check"]] = None
+    return list(checks)
+
+
+def _workspace(workspace: Path) -> Path:
+    try:
+        directory = Path(workspace).resolve(strict=True)
+    except (OSError, RuntimeError, TypeError, ValueError) as exc:
+        raise ValueError("workspace must be an existing directory") from exc
+    if not directory.is_dir():
+        raise ValueError("workspace must be an existing directory")
+    return directory
+
+
+def _environment() -> dict[str, str]:
+    return {"PATH": os.environ.get("PATH", os.defpath), "LC_ALL": "C"}
+
+
+def changed_paths(workspace: Path) -> list[str]:
+    """Read Git's repo-relative staged, unstaged and untracked paths."""
+    directory = _workspace(workspace)
+    env = _environment() | {
+        "GIT_CONFIG_NOSYSTEM": "1",
+        "GIT_CONFIG_GLOBAL": os.devnull,
+        "GIT_OPTIONAL_LOCKS": "0",
+    }
+    with TemporaryFile() as output:
+        try:
+            result = subprocess.run(
+                [
+                    "git",
+                    "-c",
+                    "core.fsmonitor=false",
+                    "status",
+                    "--porcelain=v1",
+                    "-z",
+                    "--untracked-files=all",
+                    "--no-renames",
+                    "--ignore-submodules=none",
+                ],
+                cwd=directory,
+                env=env,
+                stdin=subprocess.DEVNULL,
+                stdout=output,
+                stderr=subprocess.DEVNULL,
+                timeout=GIT_TIMEOUT,
+                check=False,
+            )
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            raise ValueError("could not read changed paths with Git status") from exc
+        if result.returncode != 0:
+            raise ValueError("Git status failed in the workspace")
+        output.seek(0)
+        records = output.read(MAX_STATUS_BYTES + 1)
+    if len(records) > MAX_STATUS_BYTES:
+        raise ValueError("Git status exceeded the output limit")
+    try:
+        paths = sorted(
+            {record[3:].decode("utf-8") for record in records.split(b"\0") if record}
+        )
+    except UnicodeDecodeError as exc:
+        raise ValueError("Git status contains a path that is not valid UTF-8") from exc
+    _list(paths, MAX_PATHS, "changed paths", minimum=0)
+    return paths
+
+
+def validate_catalog(catalog: dict[str, list[str]]) -> None:
+    """Validate the shape of an operator-controlled argument-vector catalog."""
+    if not isinstance(catalog, dict) or len(catalog) > MAX_CATALOG:
+        raise ValueError(f"catalog must be an object with at most {MAX_CATALOG} checks")
+    for name, command in catalog.items():
+        _identifier(name, _CHECK_ID, "check ID")
+        _list(command, 32, "catalog command arguments")
+        for arg in command:
+            if not isinstance(arg, str) or len(arg) > 4096 or "\0" in arg:
+                raise ValueError(f"invalid catalog arguments for check: {name}")
+            _validate_utf8(arg, "catalog argument")
+        if not command[0].strip():
+            raise ValueError(f"catalog executable is empty for check: {name}")
+
+
+def _run_check(command: list[str], directory: Path, timeout: float) -> int | None:
+    separate_group = os.name == "posix"
+    try:
+        with subprocess.Popen(
+            command,
+            cwd=directory,
+            env=_environment(),
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=separate_group,
+            shell=False,
+        ) as process:
+            try:
+                return process.wait(timeout=timeout)
+            except (subprocess.TimeoutExpired, KeyboardInterrupt):
+                if separate_group:
+                    try:
+                        os.killpg(process.pid, signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
+                else:
+                    process.kill()
+                raise
+    except (OSError, ValueError, subprocess.TimeoutExpired):
+        pass
+    return None
+
+
+def run_checks(
+    names: list[str], catalog: dict[str, list[str]], workspace: Path
+) -> list[dict]:
+    """Run approved argument vectors in order and return exit status receipts."""
+    validate_catalog(catalog)
+    _list(names, MAX_CHECKS, "check plan", minimum=0)
+    seen = set()
+    for name in names:
+        _identifier(name, _CHECK_ID, "check ID")
+        if name not in catalog:
+            raise ValueError(f"unknown check: {name}")
+        if name in seen:
+            raise ValueError(f"duplicate check in plan: {name}")
+        seen.add(name)
+    directory = _workspace(workspace)
+    deadline = monotonic() + PLAN_TIMEOUT
+    receipts = []
+    for name in names:
+        timeout = min(CHECK_TIMEOUT, deadline - monotonic())
+        exit_code = (
+            _run_check(catalog[name], directory, timeout) if timeout > 0 else None
+        )
+        receipts.append({"name": name, "ok": exit_code == 0, "exit_code": exit_code})
+    return receipts
