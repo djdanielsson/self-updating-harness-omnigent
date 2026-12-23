@@ -53,7 +53,7 @@ Type `/` to open the command list. The arrow keys select a command and Tab compl
 | `/compact` or `/compress` | Summarize earlier turns for the model and keep the original messages in scrollback |
 | `/summary`, `/older` | Read the summary or load the preceding 30 turns |
 | `/clear` | Delete this session’s stored messages and summary while keeping its harness |
-| `/model ID` | Switch models at the configured endpoint |
+| `/model`, `/model ID [THINKING]` | Pick a model from the endpoint catalog, then a thinking level, or switch directly |
 | `/rename TITLE`, `/fork [ID]` | Rename this conversation or copy the chat and harness to a separate session |
 | `/tools`, `/recover`, `/retry` | Review the last task, continue unfinished work or submit its prompt again |
 | `/changes`, `/undo` | Review file-tool changes or reverse one file transaction |

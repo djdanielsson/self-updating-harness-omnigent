@@ -5,6 +5,7 @@ import asyncio
 import json
 import os
 import re
+from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 from time import monotonic
@@ -24,7 +25,16 @@ from .coding import CodingTools, attach
 from .conversation import Conversation
 from .demo import demonstrate
 from .management import manage
-from .provider import ChatModel, ProviderError
+from .models import (
+    DEFAULT_THINKING,
+    THINKING_HINTS,
+    allowed_models,
+    is_model_allowed,
+    model_options,
+    thinking_levels,
+    thinking_options,
+)
+from .provider import ChatModel, ProviderError, list_models
 from .sessions import LocalSession
 from .standalone import bind_session, workspace_settings
 from .store import Store
@@ -44,7 +54,7 @@ _COMMANDS = {
     "/compress": "Alias for /compact",
     "/summary": "Read the saved conversation summary",
     "/older": "Show the previous page of this conversation",
-    "/model": "[ID]   Show or switch the model at this endpoint",
+    "/model": "[ID [THINKING]]   Pick a model and thinking level",
     "/clear": "Erase this saved conversation and keep its harness",
     "/demo": "Run the offline example in a temporary checkout",
     "/changes": "Review file changes made by file tools",
@@ -69,6 +79,15 @@ _MUTED = "#99a4b2"
 def _plain(text: str) -> str:
     """Strip terminal controls from provider output, paths and session labels."""
     return _CONTROL.sub("", text)
+
+
+@dataclass
+class Selector:
+    """One open picker for a model or a thinking level."""
+
+    kind: str
+    options: list[str]
+    model: str = ""
 
 
 class Composer(TextArea):
@@ -147,7 +166,9 @@ class HarnessApp(App):
         self.store = store
         self.workspace, self.catalog, self.project = workspace_settings(args)
         self.model_id = args.model
+        self.reasoning_effort = getattr(args, "reasoning_effort", None)
         self.picker: dict[str, dict] | None = None
+        self.selector: Selector | None = None
         self.prompts: list[str] = []
         self.position = 0
         self.unsent = ""
@@ -178,10 +199,22 @@ class HarnessApp(App):
         head = self.store.head(self.project)
         conversation = Conversation(self.store, grant)
         self.tools, self.snapshot, self.head = tools, snapshot, head
+        # A resumed conversation keeps the model and thinking level it used.
+        # A fresh one inherits the current selection.
+        saved = self.store.model_settings(grant["session_id"])
+        if saved is not None:
+            self.model_id = saved["model"]
+            self.reasoning_effort = saved["reasoning_effort"]
+        self._sync_model()
         self.conversation = conversation
         self.prompts = [t["prompt"] for t in conversation.turns]
         self.position = len(self.prompts)
         self.unsent = ""
+
+    def _sync_model(self) -> None:
+        """Keep subagents and compaction on the model chosen for this session."""
+        self.tools.model_id = self.model_id
+        self.tools.reasoning_effort = self.reasoning_effort
 
     @property
     def history(self) -> list[dict]:
@@ -298,14 +331,17 @@ class HarnessApp(App):
         if self.attachment:
             access += " · image"
         self.query_one("#pin", Static).update(_plain(f"{pin}  ·  {access}"))
-        self.query_one("#model", Static).update(
-            _plain(self.model_id or "No model configured")
-        )
+        label = self.model_id or "No model configured"
+        if self.reasoning_effort:
+            label += f"  ·  thinking {self.reasoning_effort}"
+        self.query_one("#model", Static).update(_plain(label))
         self._hints()
 
     def _hints(self) -> None:
         if self.picker is not None:
             hint = "↑ ↓ select   Enter resume   Esc back"
+        elif self.selector is not None:
+            hint = "↑ ↓ select   Enter confirm   Esc cancel"
         elif self.approval is not None:
             hint = "allow + Enter or Enter to deny"
         elif self.job:
@@ -342,6 +378,13 @@ class HarnessApp(App):
                 for sid, row in self.picker.items()
                 if query in sid.casefold() or query in row["title"].casefold()
             ]
+        elif self.selector is not None:
+            query = value.casefold()
+            matches = [
+                option
+                for option in self.selector.options
+                if query in option.casefold()
+            ]
         else:
             matches = (
                 [c for c in _COMMANDS if c.startswith(value)]
@@ -354,14 +397,18 @@ class HarnessApp(App):
             self.choose(0)
 
     def choose(self, step: int) -> None:
-        self.menu.display = bool(self.choices) or self.picker is not None
+        self.menu.display = (
+            bool(self.choices) or self.picker is not None or self.selector is not None
+        )
         if not self.choices:
-            self.menu.update("No matching sessions")
+            self.menu.update("No matching options")
             return
         self.choice = (self.choice + step) % len(self.choices)
         count = max(1, min(6, self.size.height // 3))
         if self.picker is not None:
             count = max(1, count // 2)
+        elif self.selector is not None:
+            count = max(1, min(10, self.size.height // 2))
         start = max(0, self.choice - count + 1)
         rows = Text()
         for index, command in enumerate(self.choices[start : start + count], start):
@@ -381,6 +428,20 @@ class HarnessApp(App):
                     style=_MUTED,
                 )
                 continue
+            if self.selector is not None:
+                note = (
+                    "  current"
+                    if self.selector.kind == "model" and command == self.model_id
+                    else THINKING_HINTS.get(command, "")
+                    if self.selector.kind == "thinking"
+                    else ""
+                )
+                rows.append(
+                    ("› " if selected else "  ") + command.ljust(14),
+                    style=f"bold {_ACCENT}" if selected else "default",
+                )
+                rows.append(("  ·  " + note) if note else "", style=_MUTED)
+                continue
             rows.append(
                 ("› " if selected else "  ") + command.ljust(12),
                 style=f"bold {_ACCENT}" if selected else _MUTED,
@@ -395,7 +456,7 @@ class HarnessApp(App):
         self.editor.move_cursor(self.editor.document.end)
 
     def complete(self) -> None:
-        if self.picker is not None:
+        if self.picker is not None or self.selector is not None:
             return
         self.enter_text(self.choices[self.choice] + " ")
 
@@ -453,9 +514,82 @@ class HarnessApp(App):
         self.enter_text(self.picker_input if restore else "")
         self._hints()
 
+    def open_selector(self, kind: str, options: list[str], *, model: str = "") -> None:
+        self.selector = Selector(kind, list(options), model)
+        self.picker_input = self.editor.text
+        self.original_placeholder = self.editor.placeholder
+        self.editor.placeholder = (
+            "Find a model" if kind == "model" else "Choose a thinking level"
+        )
+        self.enter_text("")
+        self.choices = list(options)
+        self.choice = 0
+        self.choose(0)
+        self._hints()
+
+    def close_selector(self, restore: bool = False) -> None:
+        self.selector = None
+        self.editor.placeholder = self.original_placeholder
+        self.choices = []
+        self.choose(0)
+        self.enter_text(self.picker_input if restore else "")
+        self._hints()
+
+    def choose_model(self, model_id: str) -> None:
+        """Move from the model picker to its thinking levels, or apply directly."""
+        options = thinking_options(model_id, self.provider)
+        if len(options) > 1:
+            self.open_selector("thinking", list(options), model=model_id)
+        else:
+            self.apply_model(model_id, DEFAULT_THINKING)
+
+    @property
+    def provider(self) -> str:
+        return os.environ.get("H2_PROVIDER", "chat")
+
+    def apply_model(self, model_id: str, thinking: str = DEFAULT_THINKING) -> None:
+        """Validate and use a model and thinking level for this session."""
+        effort = None if thinking == DEFAULT_THINKING else thinking
+        levels = thinking_levels(model_id, self.provider)
+        if effort is not None and effort not in levels:
+            valid = ", ".join((DEFAULT_THINKING, *levels))
+            raise ValueError(
+                f"Thinking level {effort!r} is not supported by {model_id}. "
+                f"Choose from: {valid}"
+            )
+        if not self.args.base_url:
+            raise ValueError("Set H2_BASE_URL before starting Harness².")
+        self._make_model(model_id, effort)  # validate the endpoint and settings
+        self.model_id = model_id
+        self.reasoning_effort = effort
+        self._sync_model()
+        self.store.set_model_settings(self.snapshot["session_id"], model_id, effort)
+        self.line(
+            f"Model  {model_id}  ·  thinking {effort or DEFAULT_THINKING}",
+            "success message",
+        )
+        self.refresh_status()
+
+    async def available_models(self) -> list[str]:
+        """Configured model IDs plus what the endpoint currently advertises."""
+        configured = model_options(self.model_id)
+        if not self.args.base_url:
+            return configured
+        try:
+            discovered = await list_models(
+                self.args.base_url,
+                api_key=os.getenv("H2_API_KEY"),
+                provider=self.provider,
+            )
+        except (ProviderError, ValueError):
+            discovered = []
+        return model_options(self.model_id, discovered)
+
     def action_interrupt(self) -> None:
         if self.picker is not None:
             self.close_picker(restore=True)
+        elif self.selector is not None:
+            self.close_selector(restore=True)
         elif self.job:
             self.job.cancel()
         elif self.editor.text:
@@ -476,6 +610,20 @@ class HarnessApp(App):
             if not self.approval.done():
                 self.approval.set_result(prompt == "allow")
             self.enter_text("")
+            return
+        if self.selector is not None:
+            if not self.choices:
+                return
+            option = self.choices[self.choice]
+            kind, model = self.selector.kind, self.selector.model
+            self.close_selector()
+            try:
+                if kind == "model":
+                    self.choose_model(option)
+                else:
+                    self.apply_model(model, option)
+            except ValueError as error:
+                self.line(str(error), "error message")
             return
         if self.job:
             if (
@@ -612,7 +760,7 @@ class HarnessApp(App):
             await self.compact("")
         self.line(prompt, "message user")
         try:
-            self.tools.model_id = self.model_id
+            self._sync_model()
             image, self.attachment = self.attachment, None
             result = await self.tools.run(
                 model,
@@ -644,10 +792,16 @@ class HarnessApp(App):
         )
 
     def make_model(self, model_id: str, *, stream: bool = True) -> ChatModel:
+        return self._make_model(model_id, self.reasoning_effort, stream=stream)
+
+    def _make_model(
+        self, model_id: str, effort: str | None, *, stream: bool = True
+    ) -> ChatModel:
         return ChatModel(
             base_url=self.args.base_url,
             model=model_id,
             api_key=os.getenv("H2_API_KEY"),
+            reasoning_effort=effort,
             on_delta=self.delta if stream and not self.args.no_stream else None,
         )
 
@@ -853,11 +1007,21 @@ class HarnessApp(App):
                 await demonstrate(output)
             case "/model":
                 if value:
-                    if not self.args.base_url:
-                        raise ValueError("Set H2_BASE_URL before starting Harness².")
-                    self.make_model(value)
-                    self.model_id = value
-                self.line("Model  " + (self.model_id or "unset"))
+                    model_id, _, level = value.partition(" ")
+                    if not is_model_allowed(model_id, self.model_id):
+                        allowed = ", ".join(sorted(allowed_models() or ()))
+                        raise ValueError(
+                            f"{model_id} is not in H2_ALLOWED_MODELS"
+                            + (f". Choose from: {allowed}" if allowed else "")
+                        )
+                    self.apply_model(model_id, level.strip() or DEFAULT_THINKING)
+                else:
+                    models = await self.available_models()
+                    if not models:
+                        raise ValueError(
+                            "No models available. Set H2_MODEL or H2_ALLOWED_MODELS."
+                        )
+                    self.open_selector("model", models)
             case "/session":
                 self.snapshot = s = await self.tools.snapshot()
                 self.line(

@@ -31,6 +31,18 @@ _ENDPOINTS = {
     "anthropic": b"/messages",
     "ollama": b"/chat/completions",
 }
+# The reasoning vocabulary the runtime understands, in ascending depth. Each
+# adapter forwards a subset unchanged; see provider_reasoning_efforts.
+REASONING_EFFORTS = ("none", "minimal", "low", "medium", "high", "xhigh", "max")
+_PROVIDER_EFFORTS = {
+    # Chat Completions and Responses fold "max" onto "xhigh".
+    "chat": ("none", "minimal", "low", "medium", "high", "xhigh"),
+    "responses": ("none", "minimal", "low", "medium", "high", "xhigh"),
+    # The Anthropic adapter disables thinking for "none", folds "minimal" onto
+    # "low", and budgets the remaining levels.
+    "anthropic": ("none", "low", "medium", "high", "xhigh", "max"),
+    "ollama": ("none", "minimal", "low", "medium", "high", "xhigh"),
+}
 _HEADER_NAME = re.compile(r"[!#$%&'*+.^_\x60|~0-9A-Za-z-]+")
 _RESERVED_HEADERS = {
     "accept",
@@ -63,6 +75,66 @@ def _loopback(host: str) -> bool:
         return ip_address(host).is_loopback
     except ValueError:
         return False
+
+
+def _base_url(base_url: str) -> httpx.URL:
+    """Validate an inference API root shared by requests and model listing."""
+    try:
+        url = httpx.URL(base_url)
+    except (httpx.InvalidURL, TypeError):
+        raise ValueError("Invalid inference base URL") from None
+    if (
+        url.scheme not in {"http", "https"}
+        or not url.host
+        or url.userinfo
+        or url.query
+        or url.fragment
+    ):
+        raise ValueError(
+            "Inference base URL requires HTTP(S) without credentials, query or fragment"
+        )
+    if url.scheme == "http" and not _loopback(url.host):
+        raise ValueError("Inference base URL requires HTTPS outside loopback")
+    return url
+
+
+def _api_path(url: httpx.URL, provider: str) -> bytes:
+    base_path = url.raw_path.rstrip(b"/")
+    if not base_path and (
+        provider in ("anthropic", "ollama") or url.host == "api.openai.com"
+    ):
+        base_path = b"/v1"
+    return base_path
+
+
+def _api_key(api_key: str | None) -> None:
+    if api_key is not None and (
+        not isinstance(api_key, str)
+        or not api_key
+        or len(api_key) > 8192
+        or not api_key.isascii()
+        or not api_key.isprintable()
+        or " " in api_key
+    ):
+        raise ValueError("Invalid inference API key")
+
+
+def _verify(ca_bundle: str | None) -> bool | ssl.SSLContext:
+    ca_bundle = os.environ.get("H2_CA_BUNDLE") if ca_bundle is None else ca_bundle
+    if ca_bundle is None:
+        return True
+    try:
+        return ssl.create_default_context(cafile=ca_bundle)
+    except (OSError, TypeError, ValueError):
+        raise ValueError("Invalid inference CA bundle") from None
+
+
+def provider_reasoning_efforts(provider: str | None = None) -> tuple[str, ...]:
+    """Return the thinking levels *provider* forwards, in ascending order."""
+    provider = os.environ.get("H2_PROVIDER", "chat") if provider is None else provider
+    if provider not in _ENDPOINTS:
+        raise ValueError("Invalid H2_PROVIDER")
+    return _PROVIDER_EFFORTS[provider]
 
 
 async def _response_chunks(
@@ -310,33 +382,10 @@ class ChatModel:
         output_cost_per_million: float | None = None,
         max_output_tokens: int | None = None,
     ) -> None:
-        try:
-            url = httpx.URL(base_url)
-        except (httpx.InvalidURL, TypeError):
-            raise ValueError("Invalid inference base URL") from None
-        if (
-            url.scheme not in {"http", "https"}
-            or not url.host
-            or url.userinfo
-            or url.query
-            or url.fragment
-        ):
-            raise ValueError(
-                "Inference base URL requires HTTP(S) without credentials, query or fragment"
-            )
-        if url.scheme == "http" and not _loopback(url.host):
-            raise ValueError("Inference base URL requires HTTPS outside loopback")
+        url = _base_url(base_url)
         if not isinstance(model, str) or not model.strip() or len(model) > 256:
             raise ValueError("Invalid inference model name")
-        if api_key is not None and (
-            not isinstance(api_key, str)
-            or not api_key
-            or len(api_key) > 8192
-            or not api_key.isascii()
-            or not api_key.isprintable()
-            or " " in api_key
-        ):
-            raise ValueError("Invalid inference API key")
+        _api_key(api_key)
         if type(timeout) not in (float, int) or not 0 < timeout < math.inf:
             raise ValueError("Inference timeout must be positive and finite")
 
@@ -347,14 +396,9 @@ class ChatModel:
             raise ValueError("Invalid H2_PROVIDER")
         if reasoning_effort is None:
             reasoning_effort = os.environ.get("H2_REASONING_EFFORT")
-        if reasoning_effort is not None and reasoning_effort not in (
-            "none",
-            "minimal",
-            "low",
-            "medium",
-            "high",
-            "xhigh",
-            "max",
+        if (
+            reasoning_effort is not None
+            and reasoning_effort not in REASONING_EFFORTS
         ):
             raise ValueError("Invalid H2_REASONING_EFFORT")
         max_output_tokens = _number(
@@ -394,13 +438,7 @@ class ChatModel:
             else "application/json"
         )
         self._headers["Accept-Encoding"] = "identity"
-        ca_bundle = os.environ.get("H2_CA_BUNDLE") if ca_bundle is None else ca_bundle
-        self._verify: bool | ssl.SSLContext = True
-        if ca_bundle is not None:
-            try:
-                self._verify = ssl.create_default_context(cafile=ca_bundle)
-            except (OSError, TypeError, ValueError):
-                raise ValueError("Invalid inference CA bundle") from None
+        self._verify = _verify(ca_bundle)
 
         self._native: ResponsesProtocol | AnthropicProtocol | None = None
         if provider == "responses":
@@ -420,12 +458,9 @@ class ChatModel:
             )
             self._headers[key] = value
 
-        base_path = url.raw_path.rstrip(b"/")
-        if not base_path and (
-            provider in ("anthropic", "ollama") or url.host == "api.openai.com"
-        ):
-            base_path = b"/v1"
-        self._url = url.copy_with(raw_path=base_path + _ENDPOINTS[provider])
+        self._url = url.copy_with(
+            raw_path=_api_path(url, provider) + _ENDPOINTS[provider]
+        )
         self._provider = provider
         self._model = model
         self._timeout = timeout
@@ -624,3 +659,79 @@ class ChatModel:
             )
         self._record_usage(usage)
         return message
+
+
+async def list_models(
+    base_url: str,
+    *,
+    api_key: str | None = None,
+    provider: str | None = None,
+    timeout: float = 10,
+    ca_bundle: str | None = None,
+    headers: dict[str, str] | None = None,
+) -> list[str]:
+    """List the model IDs an inference endpoint advertises.
+
+    Uses the ``GET /models`` route served by OpenAI-compatible, Ollama and
+    Anthropic APIs. Raises :class:`ProviderError` when the endpoint cannot be
+    read, so callers can fall back to configured model IDs.
+    """
+    url = _base_url(base_url)
+    _api_key(api_key)
+    if type(timeout) not in (float, int) or not 0 < timeout < math.inf:
+        raise ValueError("Inference timeout must be positive and finite")
+    provider = os.environ.get("H2_PROVIDER", "chat") if provider is None else provider
+    if provider not in _ENDPOINTS:
+        raise ValueError("Invalid H2_PROVIDER")
+    request_headers = _configured_headers(headers)
+    request_headers["Accept"] = "application/json"
+    request_headers["Accept-Encoding"] = "identity"
+    if provider == "anthropic":
+        request_headers.setdefault("anthropic-version", "2023-06-01")
+    if api_key is not None:
+        key, value = (
+            ("x-api-key", api_key)
+            if provider == "anthropic"
+            else ("authorization", f"Bearer {api_key}")
+        )
+        request_headers[key] = value
+    target = url.copy_with(raw_path=_api_path(url, provider) + b"/models")
+    try:
+        async with asyncio.timeout(timeout):
+            async with httpx.AsyncClient(
+                headers=request_headers,
+                timeout=timeout,
+                trust_env=False,
+                follow_redirects=False,
+                verify=_verify(ca_bundle),
+            ) as client:
+                async with client.stream("GET", target) as response:
+                    if not response.is_success:
+                        raise ProviderError(
+                            f"Inference provider returned HTTP {response.status_code}."
+                        )
+                    data = bytearray()
+                    async for chunk in _response_chunks(response, chunk_size=16384):
+                        data.extend(chunk)
+    except TimeoutError:
+        raise ProviderError(_TIMED_OUT) from None
+    except (httpx.HTTPError, httpx.InvalidURL):
+        raise ProviderError(_REQUEST_FAILED) from None
+    try:
+        payload = json.loads(data)
+        items = payload["data"]
+        if not isinstance(items, list):
+            raise TypeError
+    except (KeyError, TypeError, ValueError, RecursionError):
+        raise ProviderError(_INVALID_RESPONSE) from None
+    models = set()
+    for item in items:
+        model = item.get("id") if isinstance(item, dict) else None
+        if (
+            isinstance(model, str)
+            and model.strip()
+            and len(model) <= 256
+            and model.isprintable()
+        ):
+            models.add(model)
+    return sorted(models)

@@ -19,6 +19,7 @@ from harness2.store import (
     _draft_events,
     _imported_version_checks,
     _learning_budgets,
+    _session_settings,
 )
 
 EMPTY_CHAT = {"turns": [], "count": 0, "summary": "", "through": 0}
@@ -259,6 +260,7 @@ class SQLiteTranscriptTests(TranscriptCases, unittest.TestCase):
             _draft_events.drop(connection)
             _learning_budgets.drop(connection)
             _imported_version_checks.drop(connection)
+            _session_settings.drop(connection)
         self.assertCountEqual(
             inspect(self.store._engine).get_table_names(),
             ["h2_sessions", "h2_versions", "h2_heads", "h2_head_events"],
