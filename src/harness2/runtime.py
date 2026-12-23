@@ -378,6 +378,7 @@ async def run_agent(
     prompt: str,
     instructions: str = "",
     history: list[dict] | None = None,
+    summary: str = "",
     max_turns: int = 12,
     on_event=None,
 ) -> dict:
@@ -443,6 +444,16 @@ async def run_agent(
         if guidance:
             initial.append(
                 {"role": "user", "content": f"Session guidance:\n{guidance}"}
+            )
+        if summary:
+            # Keep the compacted prefix even as new tools displace recent messages.
+            # Model-generated notes never become system instructions.
+            initial.append(
+                {
+                    "role": "assistant",
+                    "content": "Earlier conversation summary (reference only, verify before acting):\n"
+                    + summary,
+                }
             )
         messages = _context(initial, user, old, work, limit)
         await emit({"type": "request", "turn": turn})

@@ -1,4 +1,4 @@
-"""Trusted controller storage for immutable versions and private session drafts."""
+"""Trusted storage for immutable versions, private drafts, and standalone chats."""
 
 from __future__ import annotations
 
@@ -16,11 +16,14 @@ from sqlalchemy import (
     Boolean,
     CheckConstraint,
     Column,
+    ForeignKey,
     Integer,
     MetaData,
     String,
     Table,
+    Text,
     create_engine,
+    delete,
     insert,
     select,
     update,
@@ -109,6 +112,38 @@ _head_events = Table(
     Column("previous_name", String(_MAX_LABEL), nullable=False),
     Column("name", String(_MAX_LABEL), nullable=False),
     Column("changed_at", BigInteger, nullable=False),
+)
+
+_chats = Table(
+    "h2_chats",
+    _metadata,
+    Column(
+        "session_id",
+        String(_MAX_LABEL),
+        ForeignKey(_sessions.c.session_id),
+        primary_key=True,
+    ),
+    Column("turn_count", BigInteger, nullable=False),
+    Column("summary", Text, nullable=False),
+    Column("through_seq", BigInteger, nullable=False),
+    Column("title", String(80), nullable=False),
+    Column("updated_at_ns", BigInteger, nullable=False),
+    CheckConstraint("turn_count >= 1 AND through_seq BETWEEN 0 AND turn_count"),
+)
+
+_chat_turns = Table(
+    "h2_chat_turns",
+    _metadata,
+    Column(
+        "session_id",
+        String(_MAX_LABEL),
+        ForeignKey(_chats.c.session_id),
+        primary_key=True,
+    ),
+    Column("seq", BigInteger, primary_key=True),
+    Column("prompt", Text, nullable=False),
+    Column("answer", Text, nullable=False),
+    CheckConstraint("seq >= 1"),
 )
 
 
@@ -211,6 +246,16 @@ def _runner(connection: Connection, token: str, *, lock: bool = False) -> _Recor
     return row
 
 
+def _lock_chat(connection: Connection, session_id: str, generation: int) -> None:
+    session = _session(connection, session_id, lock=True)
+    if (
+        type(generation) is not int
+        or session["runner_generation"] != generation
+        or session["token_hash"] is None
+    ):
+        raise Unauthorized("chat runner generation is no longer active")
+
+
 class Store:
     """Serve one installation. Keep the database URL and owner calls inside the controller."""
 
@@ -311,6 +356,146 @@ class Store:
     def show(self, session_id: str) -> dict[str, Any]:
         with self._engine.connect() as connection:
             return _snapshot(_session(connection, session_id))
+
+    def chat(
+        self, session_id: str, *, before: int | None = None, limit: int = 30
+    ) -> dict[str, Any]:
+        """Read a page of retained turns and the session's current summary."""
+        session_id = _label(session_id, "session ID")
+        if type(limit) is not int or not 0 <= limit < 2**63:
+            raise ValueError("chat limit must be a nonnegative integer")
+        if before is not None and (
+            type(before) is not int or not -(2**63) <= before < 2**63
+        ):
+            raise ValueError("chat cursor must be an integer")
+        turns = select(_chat_turns).where(_chat_turns.c.session_id == session_id)
+        if before is not None:
+            turns = turns.where(_chat_turns.c.seq < before)
+        page = turns.order_by(_chat_turns.c.seq.desc()).limit(limit).subquery()
+        # One statement keeps the page and metadata consistent during a concurrent write.
+        query = (
+            select(
+                _chats.c.turn_count,
+                _chats.c.summary,
+                _chats.c.through_seq,
+                page.c.seq,
+                page.c.prompt,
+                page.c.answer,
+            )
+            .select_from(
+                _sessions.outerjoin(_chats).outerjoin(
+                    page, _chats.c.session_id == page.c.session_id
+                )
+            )
+            .where(_sessions.c.session_id == session_id)
+            .order_by(page.c.seq)
+        )
+        with self._engine.connect() as connection:
+            rows = connection.execute(query).mappings().all()
+        if not rows:
+            raise NotFound("session does not exist")
+        chat = rows[0]
+        return {
+            "turns": [
+                {"seq": row["seq"], "prompt": row["prompt"], "answer": row["answer"]}
+                for row in rows
+                if row["seq"] is not None
+            ],
+            "count": chat["turn_count"] or 0,
+            "summary": chat["summary"] or "",
+            "through": chat["through_seq"] or 0,
+        }
+
+    def append_turn(
+        self, session_id: str, generation: int, prompt: str, answer: str
+    ) -> None:
+        if not isinstance(prompt, str) or not isinstance(answer, str):
+            raise ValueError("chat prompt and answer must be text")  # noqa: TRY004
+        with self._write() as connection:
+            _lock_chat(connection, session_id, generation)
+            chat = _chats.c.session_id == session_id
+            count = connection.scalar(select(_chats.c.turn_count).where(chat))
+            updated_at_ns = time.time_ns()
+            if count is None:
+                seq = 1
+                connection.execute(
+                    insert(_chats).values(
+                        session_id=session_id,
+                        turn_count=seq,
+                        summary="",
+                        through_seq=0,
+                        title=" ".join(prompt.split())[:80].rstrip(),
+                        updated_at_ns=updated_at_ns,
+                    )
+                )
+            else:
+                seq = count + 1
+                connection.execute(
+                    update(_chats)
+                    .where(chat)
+                    .values(turn_count=seq, updated_at_ns=updated_at_ns)
+                )
+            connection.execute(
+                insert(_chat_turns).values(
+                    session_id=session_id, seq=seq, prompt=prompt, answer=answer
+                )
+            )
+
+    def compact_chat(
+        self, session_id: str, generation: int, through: int, summary: str
+    ) -> None:
+        """Record a summary through a turn, retaining the complete transcript."""
+        if type(through) is not int or not 1 <= through < 2**63:
+            raise ValueError("chat summary must cover a positive turn number")
+        if not isinstance(summary, str):
+            raise ValueError("chat summary must be text")  # noqa: TRY004
+        with self._write() as connection:
+            _lock_chat(connection, session_id, generation)
+            applied = connection.execute(
+                update(_chats)
+                .where(
+                    _chats.c.session_id == session_id,
+                    _chats.c.through_seq <= through,
+                    _chats.c.turn_count >= through,
+                )
+                .values(
+                    through_seq=through, summary=summary, updated_at_ns=time.time_ns()
+                )
+            )
+            if applied.rowcount != 1:
+                raise Conflict("chat changed before compaction")
+
+    def clear_chat(self, session_id: str, generation: int) -> None:
+        with self._write() as connection:
+            _lock_chat(connection, session_id, generation)
+            connection.execute(
+                delete(_chat_turns).where(_chat_turns.c.session_id == session_id)
+            )
+            connection.execute(delete(_chats).where(_chats.c.session_id == session_id))
+
+    def chats(self, project: str) -> list[dict[str, Any]]:
+        """List sessions in a project that have standalone chat activity."""
+        project = _label(project, "project")
+        query = (
+            select(
+                _sessions.c.session_id,
+                _sessions.c.version,
+                _sessions.c.mode,
+                _sessions.c.frozen,
+                _chats.c.turn_count.label("count"),
+                _chats.c.through_seq.label("through"),
+                _chats.c.title,
+                _chats.c.updated_at_ns,
+            )
+            .select_from(_sessions.join(_chats))
+            .where(_sessions.c.project == project)
+            .order_by(_chats.c.updated_at_ns.desc(), _sessions.c.session_id)
+        )
+        with self._engine.connect() as connection:
+            results = [dict(row) for row in connection.execute(query).mappings()]
+        for chat in results:
+            chat["updated_at"] = chat.pop("updated_at_ns") // 1_000_000_000
+        return results
 
     def inspect(self, token: str) -> dict[str, Any]:
         with self._engine.connect() as connection:

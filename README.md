@@ -38,19 +38,33 @@ Type `/` to open the command list. The arrow keys select a command and Tab compl
 | `/session`, `/diff` | Inspect the session ID, rules and changes to the harness |
 | `/save v1`, then `/promote v1` | Save a version and make it the default for future sessions |
 | `/versions` | List saved versions and the project default |
-| `/new`, `/new v1`, `/clean` | Start fresh with the default, a named version or the empty baseline |
-| `/resume first` | Reopen the original session's harness with an empty chat |
-| `/clear` | Clear conversation and prompt history while keeping the current draft |
+| **Ctrl+N** or `/new` | Start a new conversation with the project default and its own draft |
+| `/new --session review`, `/new v1`, `/clean` | Name a new session, pin a saved version, or start at the empty baseline |
+| **Ctrl+R**, `/resume` or `/sessions` | Find a conversation in this project by title or ID. Use ↑ ↓ and Enter to open it |
+| `/resume first` | Restore the transcript, summary, pinned version and private draft by session ID |
+| `/compact` or `/compress` | Summarize earlier turns for the model and keep the original messages in scrollback |
+| `/summary`, `/older` | Read the summary or load the preceding 30 turns |
+| `/clear` | Delete this session’s stored messages and summary while keeping its harness |
 | `/model ID` | Switch models at the configured endpoint |
 | `/help`, `/quit` | Show shortcuts or leave the terminal |
 
-Conversation history stays in memory. The session harness persists in the database. Session switches clear the chat and keep the same files. Launch with `h2 --project myapp --write` to enable editing or `h2 --project myapp --clean --frozen` for a fixed baseline.
+### Pick up where you left off
+
+Completed prompts and final answers are saved automatically in the [local state database](docs/storage.md#standalone-conversations). Start a second conversation with Ctrl+N, then press Ctrl+R and search for a word from the first prompt. You can quit and resume directly from the shell with `h2 --project myapp --resume first`. Use `h2 sessions myapp` to list saved conversations. Empty sessions stay out of the picker. Earlier releases saved only harness drafts, which you can still open by ID.
+
+Switching sessions keeps the same checkout. Use separate worktrees for independent file changes. Launch with `h2 --project myapp --write` to enable editing or `h2 --project myapp --clean --frozen` for a fixed baseline.
+
+### Compress context
+
+Try `/compress keep API decisions and unfinished tests`. The optional text tells the model what to prioritize. Harness² sends earlier messages to the configured model without tools and saves a summary of up to 8 KiB. When multiple turns are available, the latest exchange stays verbatim. Future prompts include the summary plus recent unsummarized messages within the context budget. Compression saves context space, leaves the full transcript on disk and keeps the harness unchanged. A cancelled or failed compression leaves the previous summary intact.
+
+Manual compression is the default. Add `--auto-compact` to `h2` or `h2 run` to summarize before a new task when unsummarized history reaches the harness message limit or half the runtime byte budget. Compression can use multiple model requests on long histories.
 
 ### Single tasks and scripts
 
 Use `h2 run` when you want the result printed to your shell. For example, `h2 run --project myapp 'Summarize this checkout'` creates a new session.
 
-Run from the desired checkout or pass `--workspace PATH`. Use a fresh session name each time or omit `--session` to generate one. If the model skips a proposal, the harness diff is empty. Use `h2 run --project myapp --resume first '…'` to continue with the same draft and fresh conversation.
+Run from the desired checkout or pass `--workspace PATH`. Use a fresh session name each time or omit `--session` to generate one. If the model skips a proposal, the harness diff is empty. Use `h2 run --project myapp --resume first '…'` to continue the same conversation and draft across CLI and TUI runs.
 
 - File tools list and read by default. Add `--write` to create files or edit text after a digest check. Review changes with Git.
 - To authorize checks, pass `--catalog /trusted/checks.json`. The model chooses from these IDs. The catalog maps IDs to commands and must stay outside writable workspaces. Reuse it when loading rules that require those checks.

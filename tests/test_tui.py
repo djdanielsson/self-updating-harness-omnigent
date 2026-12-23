@@ -96,7 +96,102 @@ class TerminalTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(
                     app.snapshot["spec"]["policy"]["guidance"], "Run pytest."
                 )
+                self.assertEqual(len(app.history), 4)
+                self.assertEqual(app.history[-1]["content"], "Second answer.")
+                self.assertEqual(len(app.query("Markdown")), 2)
+
+    async def test_search_pick_new_and_cancel(self):
+        app = self.app
+        with patch(
+            "harness2.tui.ChatModel",
+            return_value=AsyncMock(return_value={"content": "ack"}),
+        ):
+            async with app.run_test() as pilot:
+                await self.send(pilot, "Citrus cakes")
+                await pilot.press("ctrl+n")
+                await pilot.pause()
+                self.assertNotEqual(app.snapshot["session_id"], "first")
                 self.assertFalse(app.history)
+                await self.send(pilot, "Dinner plan")
+                await pilot.press("a", "ctrl+r")
+                self.assertEqual(len(app.choices), 2)
+                await pilot.press("escape")
+                self.assertEqual(app.editor.text, "a")
+                await self.send(pilot, "/resume")
+                await pilot.press("c", "i", "t")
+                self.assertEqual(app.choices, ["first"])
+                await pilot.press("enter")
+                await pilot.pause()
+                self.assertEqual(app.snapshot["session_id"], "first")
+                self.assertEqual(app.history[0]["content"], "Citrus cakes")
+                await self.send(pilot, "/new --session named")
+                self.assertEqual(app.snapshot["session_id"], "named")
+                self.assertFalse(app.history)
+
+    async def test_compression_restores_after_restart_and_clear(self):
+        app = self.app
+        model = AsyncMock(
+            side_effect=[
+                {"content": "one"},
+                {"content": "two"},
+                {"content": "A short note."},
+                {"content": "three"},
+            ]
+        )
+        with patch("harness2.tui.ChatModel", return_value=model):
+            async with app.run_test() as pilot:
+                await self.send(pilot, "Original task")
+                await self.send(pilot, "Follow-up")
+                await self.send(pilot, "/compress preserve filenames")
+                self.assertEqual(model.await_args.args[1], [])
+                self.assertIn(
+                    "preserve filenames", model.await_args.args[0][-1]["content"]
+                )
+                self.assertEqual(app.conversation.summary, "A short note.")
+                self.assertEqual(len(app.history), 2)
+                self.assertEqual(len(app.query("Markdown")), 2)
+            app.args.session = None
+            app.args.resume = "first"
+            self.app = app = HarnessApp(app.args, self.store)
+            async with app.run_test() as pilot:
+                self.assertEqual(len(app.query("Markdown")), 2)
+                await self.send(pilot, "Continue")
+                messages = model.await_args.args[0]
+                self.assertIn("A short note.", messages[1]["content"])
+                self.assertEqual(
+                    [m["content"] for m in messages[2:]],
+                    ["Follow-up", "two", "Continue"],
+                )
+                self.assertEqual(self.store.chat("first")["count"], 3)
+                await self.send(pilot, "/clear")
+                self.assertFalse(app.history)
+                self.assertFalse(app.conversation.summary)
+                self.assertEqual(self.store.chat("first")["count"], 0)
+
+    async def test_older_transcript_and_automatic_compression(self):
+        app = self.app
+        for n in range(32):
+            self.store.append_turn("first", 1, f"Question {n}", f"Reply {n}")
+        app.args.auto_compact = True
+        model = AsyncMock(
+            side_effect=[
+                {"content": "First page."},
+                {"content": "All earlier decisions."},
+                {"content": "Next."},
+            ]
+        )
+        with patch("harness2.tui.ChatModel", return_value=model):
+            async with app.run_test() as pilot:
+                await self.send(pilot, "/resume first")
+                self.assertEqual(app.earliest, 3)
+                await self.send(pilot, "/older")
+                self.assertEqual(app.earliest, 1)
+                self.assertEqual(len(app.query("Markdown")), 32)
+                await self.send(pilot, "Continue")
+                messages = model.await_args.args[0]
+                self.assertIn("All earlier decisions.", messages[1]["content"])
+                self.assertEqual(messages[2]["content"], "Question 31")
+                self.assertEqual(app.conversation.count, 33)
 
     async def test_multiline_history_and_command_menu(self):
         app = self.app
@@ -138,6 +233,7 @@ class TerminalTests(unittest.IsolatedAsyncioTestCase):
                 self.assertIsNone(app.preview)
                 self.assertFalse(app.history)
                 self.assertEqual(app.editor.text, "b")
+                self.assertEqual(self.store.chats("app"), [])
 
     async def test_failed_switch_keeps_current_session(self):
         app = self.app

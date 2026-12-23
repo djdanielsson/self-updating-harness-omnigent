@@ -255,4 +255,12 @@ class DirectModelTest(unittest.TestCase):
             self.assertEqual(run()["version"], "v1")
             self.assertEqual(run("--clean", "--frozen")["digest"], digest(baseline()))
             self.assertEqual(run("--resume", "first")["digest"], first["digest"])
+            messages = requests[-1][2]["messages"]
+            self.assertEqual(messages[-2], {"role": "assistant", "content": "Done"})
+            first_chat = next(
+                row
+                for row in cli("sessions", "billing")
+                if row["session_id"] == "first"
+            )
+            self.assertEqual(first_chat["count"], 2)
             self.assertEqual(run("--version", "v1")["digest"], first["digest"])

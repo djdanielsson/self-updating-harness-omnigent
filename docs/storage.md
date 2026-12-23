@@ -19,6 +19,14 @@ An existing binding keeps its starting rules and private draft across process re
 
 The controller accepts up to two patches per session. Each proposal names the current rules digest. Revert uses the reviewed current digest to restore the previous draft once, and the original patch still counts toward the session limit. Frozen bindings retain a fixed spec.
 
+## Standalone conversations
+
+`h2` and `h2 run` store completed prompt and final answer pairs in `h2_chat_turns`. The related `h2_chats` row holds the first prompt's title, last activity, summary and the number of turns it covers. Both tables are created automatically alongside older installations. The database stores text in plaintext, so protect its permissions and backups and avoid putting secrets in prompts. Slash commands, tool payloads, provisional output, cancelled turns and blocked answers are excluded from the transcript. Harness edits made during interrupted turns can still be present in the draft.
+
+Resume with the original project and the same authorized check IDs. Opening a session rotates its grant and prevents an older process from writing more turns. Choose the model, endpoint and file editing permissions at launch. The model receives the saved context when you continue or compress. Review your provider configuration before switching back to a sensitive project.
+
+Use `/new` to set aside the current conversation and `/clear` only to erase the current stored transcript and summary. Clearing preserves the pin, draft and saved versions. Compression retains the original transcript. Saved harness versions never include messages or summaries. The Omnigent adapter uses Omnigent's conversation history and does not duplicate those messages in the standalone tables.
+
 ## Publication
 
 `h2 diff SESSION` shows changes against the original pin. `h2 save SESSION --as NAME --expect DIGEST` creates an immutable version under the session's project. Retrying the same session, name and digest returns the original version, even if the draft has since changed. The controller reserves `baseline` and names shaped like a SHA-256 hex digest.

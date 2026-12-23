@@ -60,11 +60,17 @@ def _session_options(run):
     run.add_argument(
         "--catalog", type=Path, help="Trusted JSON file of approved checks to execute"
     )
+    run.add_argument(
+        "--auto-compact",
+        action="store_true",
+        help="Summarize older chat near the context limit (extra model requests)",
+    )
     run.add_argument("--max-turns", type=int, default=12)
     identity = run.add_mutually_exclusive_group()
     identity.add_argument("--session", help="Name a fresh session (default: generated)")
     identity.add_argument(
-        "--resume", help="Reuse a pin and draft with a new task, without chat history"
+        "--resume",
+        help="Continue a saved conversation with its pinned harness and draft",
     )
     mode = run.add_mutually_exclusive_group()
     mode.add_argument(
@@ -151,6 +157,7 @@ def workspace_settings(args: argparse.Namespace) -> tuple[Path, dict, str]:
 
 
 async def run_task(args: argparse.Namespace, store: Store) -> bool:
+    from .conversation import Conversation
     from .provider import ChatModel
     from .runtime import run_agent
     from .workspace import WorkspaceTools
@@ -180,13 +187,22 @@ async def run_task(args: argparse.Namespace, store: Store) -> bool:
     tools = WorkspaceTools(
         workspace=workspace, catalog=catalog, session=session, allow_write=args.write
     )
+    conversation = Conversation(store, grant)
+    if args.auto_compact and conversation.needs_compaction(grant["spec"]):
+        if not args.json:
+            print("Compressing earlier conversation", file=sys.stderr)
+        await conversation.compact(model)
     result = await run_agent(
+        history=conversation.history,
+        summary=conversation.summary,
         model=model,
         tools=tools,
         prompt=args.prompt,
         max_turns=args.max_turns,
         on_event=report,
     )
+    if result["status"] == "completed":
+        conversation.append(args.prompt, result["text"])
     final = session.inspect()
     if args.json:
         print(

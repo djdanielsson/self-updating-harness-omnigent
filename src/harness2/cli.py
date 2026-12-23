@@ -72,6 +72,9 @@ def make_parser() -> argparse.ArgumentParser:
     commands.add_parser("list", help="List saved versions for a project").add_argument(
         "project"
     )
+    commands.add_parser(
+        "sessions", help="List saved conversations for a project"
+    ).add_argument("project")
     for command, help_text in (
         ("promote", "Set a reviewed version as the project default"),
         ("restore", "Restore a previous version or baseline as the project default"),
@@ -135,6 +138,8 @@ def run_command(args: argparse.Namespace, store: "Store") -> dict | list | str |
             return store.save(args.session, args.name, args.digest)
         case "head":
             return store.head(args.project)
+        case "sessions":
+            return store.chats(args.project)
         case "list":
             return store.versions(args.project)
         case "promote" | "restore":

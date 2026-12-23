@@ -5,6 +5,7 @@ import asyncio
 import json
 import os
 import re
+from datetime import datetime
 from pathlib import Path
 from time import monotonic
 
@@ -18,9 +19,10 @@ from textual.containers import Horizontal, VerticalScroll
 from textual.widgets import Markdown, Static, TextArea
 
 from .cli import draft_diff
+from .conversation import Conversation
 from .demo import demonstrate
-from .provider import ChatModel
-from .runtime import MAX_CONTEXT_MESSAGES, run_agent
+from .provider import ChatModel, ProviderError
+from .runtime import run_agent
 from .sessions import LocalSession
 from .standalone import bind_session, workspace_settings
 from .store import Store
@@ -33,11 +35,16 @@ _COMMANDS = {
     "/save": "NAME   Save this draft as an immutable version",
     "/versions": "List versions and the project default",
     "/promote": "NAME   Set the default for future sessions",
-    "/new": "[VERSION]   Start at the project default or a saved version",
+    "/new": "[VERSION]   Start fresh, optionally at a saved version",
     "/clean": "Start a fresh session at the empty baseline",
-    "/resume": "ID   Reopen a session draft with fresh chat",
+    "/resume": "[ID]   Pick a saved conversation or resume by ID",
+    "/sessions": "Browse this project's conversations",
+    "/compact": "[FOCUS]   Summarize older turns for the model",
+    "/compress": "Alias for /compact",
+    "/summary": "Read the saved conversation summary",
+    "/older": "Show the previous page of this conversation",
     "/model": "[ID]   Show or switch the model at this endpoint",
-    "/clear": "Clear chat while keeping the harness",
+    "/clear": "Erase this saved conversation and keep its harness",
     "/demo": "Run the offline example in a temporary checkout",
     "/quit": "Close Harness²",
 }
@@ -74,13 +81,15 @@ class Composer(TextArea):
 
 
 class HarnessApp(App):
-    """One terminal workspace, with a fresh conversation per session binding."""
+    """One workspace with switchable, durable conversations."""
 
     ENABLE_COMMAND_PALETTE = False
     TITLE = "Harness²"
     BINDINGS = (
         Binding("ctrl+c,escape", "interrupt", priority=True),
         Binding("ctrl+d", "close", priority=True),
+        Binding("ctrl+r", "sessions", priority=True),
+        Binding("ctrl+n", "new", priority=True),
         Binding("pageup", "scroll(-1)", priority=True),
         Binding("pagedown", "scroll(1)", priority=True),
         Binding("ctrl+end", "latest", priority=True),
@@ -125,7 +134,7 @@ class HarnessApp(App):
         self.store = store
         self.workspace, self.catalog, self.project = workspace_settings(args)
         self.model_id = args.model
-        self.history: list[dict] = []
+        self.picker: dict[str, dict] | None = None
         self.prompts: list[str] = []
         self.position = 0
         self.unsent = ""
@@ -142,18 +151,24 @@ class HarnessApp(App):
     def _bind(self, options: argparse.Namespace) -> None:
         grant = bind_session(options, self.store, self.project, sorted(self.catalog))
         session = LocalSession(self.store, grant)
-        self.tools = WorkspaceTools(
+        tools = WorkspaceTools(
             workspace=self.workspace,
             catalog=self.catalog,
             session=session,
             allow_write=self.args.write,
         )
-        self.snapshot = session.inspect()
-        self.head = self.store.head(self.project)
-        self.history.clear()
-        self.prompts.clear()
-        self.position = 0
+        snapshot = session.inspect()
+        head = self.store.head(self.project)
+        conversation = Conversation(self.store, grant)
+        self.tools, self.snapshot, self.head = tools, snapshot, head
+        self.conversation = conversation
+        self.prompts = [t["prompt"] for t in conversation.turns]
+        self.position = len(self.prompts)
         self.unsent = ""
+
+    @property
+    def history(self) -> list[dict]:
+        return self.conversation.history
 
     def compose(self) -> ComposeResult:
         folder = str(self.workspace)
@@ -190,17 +205,60 @@ class HarnessApp(App):
         self.editor.focus()
         self.refresh_status()
         self.set_interval(0.12, self.tick)
-        self.session_label()
+        self.restore_chat()
         if not self.model_id or not self.args.base_url:
             self.line(
                 "Try /demo offline. For live chat, launch with H2_BASE_URL and H2_MODEL set.",
                 "warning message",
             )
-        else:
+        elif not self.conversation.count:
             self.line(
-                "Type a task to begin. Use /help for shortcuts and /session to inspect the harness.",
+                "Type a task to begin. Ctrl+R resumes a session. Ctrl+N starts a new one.",
                 "note",
             )
+
+    def restore_chat(self) -> None:
+        self.session_label()
+        c = self.conversation
+        self.earliest = c.turns[0]["seq"] if c.turns else 1
+        if self.earliest > 1:
+            self.paging_label = self.line(
+                f"{self.earliest - 1} earlier turns available. Use /older to show more."
+            )
+        for turn in c.turns:
+            self.line(turn["prompt"], "message user")
+            self.chat.mount(Markdown(_plain(turn["answer"]), open_links=False))
+        if c.through:
+            self.line(
+                f"Context summarized through turn {c.through}. Use /summary to read it."
+            )
+        self.chat.anchor()
+
+    async def older(self) -> None:
+        if self.earliest <= 1:
+            raise ValueError("All earlier messages are already visible.")
+        page = self.store.chat(self.conversation.session_id, before=self.earliest)
+        widgets = []
+        for turn in page["turns"]:
+            widgets.extend(
+                [
+                    Static(
+                        _plain(turn["prompt"]), markup=False, classes="message user"
+                    ),
+                    Markdown(_plain(turn["answer"]), open_links=False),
+                ]
+            )
+        if widgets:
+            self.earliest = page["turns"][0]["seq"]
+            await self.chat.mount(*widgets, after=self.paging_label)
+            if self.earliest > 1:
+                self.paging_label.update(
+                    f"{self.earliest - 1} earlier turns available. Use /older to show more."
+                )
+            else:
+                await self.paging_label.remove()
+            self.chat.anchor(False)
+            self.chat.scroll_home(animate=False)
 
     def session_label(self) -> None:
         s = self.snapshot
@@ -220,7 +278,9 @@ class HarnessApp(App):
         self._hints()
 
     def _hints(self) -> None:
-        if self.job:
+        if self.picker is not None:
+            hint = "↑ ↓ select   Enter resume   Esc back"
+        elif self.job:
             hint = "Esc cancel"
         elif self.size.width < 66:
             hint = "/ help"
@@ -247,28 +307,52 @@ class HarnessApp(App):
 
     def on_text_area_changed(self, event: TextArea.Changed) -> None:
         value = event.text_area.text
-        matches = (
-            [c for c in _COMMANDS if c.startswith(value)]
-            if value.startswith("/")
-            else []
-        )
+        if self.picker is not None:
+            query = value.casefold()
+            matches = [
+                sid
+                for sid, row in self.picker.items()
+                if query in sid.casefold() or query in row["title"].casefold()
+            ]
+        else:
+            matches = (
+                [c for c in _COMMANDS if c.startswith(value)]
+                if value.startswith("/")
+                else []
+            )
         if self.choices != matches:
             self.choices = matches
             self.choice = 0
             self.choose(0)
 
     def choose(self, step: int) -> None:
-        self.menu.display = bool(self.choices)
+        self.menu.display = bool(self.choices) or self.picker is not None
         if not self.choices:
+            self.menu.update("No matching sessions")
             return
         self.choice = (self.choice + step) % len(self.choices)
         count = max(1, min(6, self.size.height // 3))
+        if self.picker is not None:
+            count = max(1, count // 2)
         start = max(0, self.choice - count + 1)
         rows = Text()
         for index, command in enumerate(self.choices[start : start + count], start):
             if index > start:
                 rows.append("\n")
             selected = index == self.choice
+            if self.picker is not None:
+                row = self.picker[command]
+                date = datetime.fromtimestamp(row["updated_at"]).strftime("%b %d %H:%M")
+                title = _plain(row["title"])
+                rows.append(
+                    ("› " if selected else "  ") + title,
+                    style=f"bold {_ACCENT}" if selected else "default",
+                )
+                rows.append(
+                    f"\n  {date} · {row['count']} turns · {command} · {row['version']}",
+                    style=_MUTED,
+                )
+                continue
             rows.append(
                 ("› " if selected else "  ") + command.ljust(12),
                 style=f"bold {_ACCENT}" if selected else _MUTED,
@@ -283,6 +367,8 @@ class HarnessApp(App):
         self.editor.move_cursor(self.editor.document.end)
 
     def complete(self) -> None:
+        if self.picker is not None:
+            return
         self.enter_text(self.choices[self.choice] + " ")
 
     def recall(self, step: int) -> None:
@@ -303,8 +389,46 @@ class HarnessApp(App):
     def action_latest(self) -> None:
         self.chat.anchor()
 
+    def action_sessions(self) -> None:
+        if self.job or self.picker is not None:
+            return
+        try:
+            self.open_picker()
+        except SQLAlchemyError:
+            self.line("Could not load saved sessions.", "error message")
+
+    def action_new(self) -> None:
+        if not self.job and self.picker is None and not self.editor.text:
+            self.enter_text("/new")
+            self.submit()
+
+    def open_picker(self) -> None:
+        sessions = self.store.chats(self.project)
+        if not sessions:
+            self.line("No saved conversations for this project yet.")
+            return
+        self.picker = {row["session_id"]: row for row in sessions}
+        self.picker_input = self.editor.text
+        self.original_placeholder = self.editor.placeholder
+        self.editor.placeholder = "Find a session by title or ID"
+        self.enter_text("")
+        self.choices = list(self.picker)
+        self.choice = 0
+        self.choose(0)
+        self._hints()
+
+    def close_picker(self, restore: bool) -> None:
+        self.picker = None
+        self.editor.placeholder = self.original_placeholder
+        self.choices = []
+        self.choose(0)
+        self.enter_text(self.picker_input if restore else "")
+        self._hints()
+
     def action_interrupt(self) -> None:
-        if self.job:
+        if self.picker is not None:
+            self.close_picker(restore=True)
+        elif self.job:
             self.job.cancel()
         elif self.editor.text:
             self.enter_text("")
@@ -320,7 +444,14 @@ class HarnessApp(App):
 
     def submit(self) -> None:
         prompt = self.editor.text.strip()
-        if not prompt or self.job:
+        if self.job:
+            return
+        if self.picker is not None:
+            if not self.choices:
+                return
+            prompt = "/resume " + self.choices[self.choice]
+            self.close_picker(restore=False)
+        if not prompt:
             return
         if self.choices and prompt not in _COMMANDS and prompt.startswith("/"):
             self.complete()
@@ -348,7 +479,7 @@ class HarnessApp(App):
                 "warning message",
             )
         elif error := task.exception():
-            if isinstance(error, ValueError):
+            if isinstance(error, (ValueError, ProviderError)):
                 message = str(error)
             elif isinstance(error, SQLAlchemyError):
                 message = "Database operation failed."
@@ -374,6 +505,10 @@ class HarnessApp(App):
                 "warning message",
             )
             return
+        if self.args.auto_compact and self.conversation.needs_compaction(
+            self.snapshot["spec"]
+        ):
+            await self.compact("")
         model = self.make_model(self.model_id)
         self.line(prompt, "message user")
         try:
@@ -382,6 +517,7 @@ class HarnessApp(App):
                 tools=self.tools,
                 prompt=prompt,
                 history=self.history,
+                summary=self.conversation.summary,
                 max_turns=self.args.max_turns,
                 on_event=self.report,
             )
@@ -389,23 +525,29 @@ class HarnessApp(App):
             self.snapshot = await self.tools.snapshot()
         self.drop_preview()
         if result["status"] == "completed":
-            self.history.extend(
-                [
-                    {"role": "user", "content": prompt},
-                    {"role": "assistant", "content": result["text"]},
-                ]
-            )
-            self.history = self.history[-MAX_CONTEXT_MESSAGES:]
+            self.conversation.append(prompt, result["text"])
             await self.chat.mount(Markdown(_plain(result["text"]), open_links=False))
         else:
             self.line("Blocked · " + result["text"], "error message")
 
-    def make_model(self, model_id: str) -> ChatModel:
+    async def compact(self, focus: str) -> None:
+        if not self.model_id or not self.args.base_url:
+            raise ValueError("Compression needs H2_MODEL and H2_BASE_URL.")
+        self.activity = "Compressing conversation"
+        await self.conversation.compact(
+            self.make_model(self.model_id, stream=False), focus
+        )
+        self.line(
+            f"Summarized through turn {self.conversation.through}  ·  /summary to review",
+            "success message",
+        )
+
+    def make_model(self, model_id: str, *, stream: bool = True) -> ChatModel:
         return ChatModel(
             base_url=self.args.base_url,
             model=model_id,
             api_key=os.getenv("H2_API_KEY"),
-            on_delta=None if self.args.no_stream else self.delta,
+            on_delta=self.delta if stream and not self.args.no_stream else None,
         )
 
     async def delta(self, chunk: str) -> None:
@@ -466,9 +608,17 @@ class HarnessApp(App):
     async def command(self, name: str, value: str) -> None:
         if name not in _COMMANDS:
             raise ValueError("Unknown command. Type /help to see the list.")
-        if name in {"/save", "/resume", "/promote"} and not value:
+        if name in {"/save", "/promote"} and not value:
             raise ValueError(f"Usage  {name} " + _COMMANDS[name])
-        if value and name not in {"/save", "/resume", "/promote", "/new", "/model"}:
+        if value and name not in {
+            "/save",
+            "/resume",
+            "/promote",
+            "/new",
+            "/model",
+            "/compact",
+            "/compress",
+        }:
             raise ValueError(f"{name} takes no arguments.")
         s = self.snapshot
         match name:
@@ -477,11 +627,23 @@ class HarnessApp(App):
             case "/help":
                 self.line(
                     "\n".join(f"{cmd:12}{desc}" for cmd, desc in _COMMANDS.items())
-                    + "\n\n↑ ↓ history or selection   Tab complete   Ctrl+J newline\nPgUp PgDn scroll   Ctrl+End latest   Esc cancel   Ctrl+D exit"
+                    + "\n\n↑ ↓ history or selection   Tab complete   Ctrl+J newline\nPgUp PgDn scroll   Ctrl+End latest   Ctrl+N new   Ctrl+R resume   Esc cancel   Ctrl+D exit"
                 )
+            case "/sessions" | "/resume" if not value:
+                self.open_picker()
+            case "/compact" | "/compress":
+                await self.compact(value)
+            case "/summary":
+                self.line(
+                    self.conversation.summary or "This conversation has no summary yet."
+                )
+            case "/older":
+                await self.older()
             case "/clear":
-                self.history.clear()
+                self.conversation.clear()
+                self.earliest = 1
                 self.prompts.clear()
+                self.unsent = ""
                 self.position = 0
                 await self.chat.remove_children()
                 self.line("Chat cleared. Harness kept.")
@@ -509,7 +671,9 @@ class HarnessApp(App):
             case "/session":
                 self.snapshot = s = await self.tools.snapshot()
                 self.line(
-                    f"{self.project}  ·  {s['session_id']}\n{s['mode']}  ·  {s['version']}  ·  {s['accepted_patches']}/2 patches\n"
+                    f"{self.project}  ·  {s['session_id']}\n"
+                    f"{self.conversation.count} turns  ·  {self.conversation.through} summarized\n"
+                    f"{s['mode']}  ·  {s['version']}  ·  {s['accepted_patches']}/2 patches\n"
                     + json.dumps(s["spec"], ensure_ascii=False, indent=2)
                 )
             case "/diff":
@@ -561,6 +725,9 @@ class HarnessApp(App):
                 options.resume = value if name == "/resume" else None
                 if options.resume:
                     options.frozen = False
+                if name == "/new" and value.startswith("--session "):
+                    options.session = value.removeprefix("--session ").strip()
+                    options.version = None
                 self._bind(options)
                 await self.chat.remove_children()
-                self.session_label()
+                self.restore_chat()
