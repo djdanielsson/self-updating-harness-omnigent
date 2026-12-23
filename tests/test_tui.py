@@ -1,0 +1,158 @@
+"""Exercise terminal interactions against real session state without provider keys."""
+
+import asyncio
+import os
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import AsyncMock, patch
+
+from harness2.cli import make_parser
+from harness2.demo import _tool
+from harness2.engine import baseline, digest
+from harness2.store import Store
+from harness2.tui import HarnessApp
+
+
+class TerminalTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        db = f"sqlite:///{temp.name}/state.db"
+        self.enterContext(patch.dict(os.environ, {"H2_DATABASE_URL": db}))
+        self.store = Store(db)
+        self.addCleanup(self.store.close)
+        workspace = Path(temp.name) / "checkout"
+        workspace.mkdir()
+        args = make_parser().parse_args(
+            [
+                "tui",
+                "--project",
+                "app",
+                "--session",
+                "first",
+                "--workspace",
+                str(workspace),
+                "--base-url",
+                "https://model.invalid/v1",
+                "--model",
+                "fixture",
+            ]
+        )
+        self.app = HarnessApp(args, self.store)
+
+    async def send(self, pilot, message):
+        self.app.enter_text(message)
+        await pilot.pause()
+        await pilot.press("enter")
+        async with asyncio.timeout(5):
+            while self.app.job:
+                await pilot.pause(0.02)
+        await pilot.pause()
+        self.assertFalse(self.app.editor.text)
+
+    async def test_conversation_and_harness_lifecycle(self):
+        model = AsyncMock(
+            side_effect=[
+                _tool(
+                    "propose_patch",
+                    patch={
+                        "base": digest(baseline()),
+                        "schema": 1,
+                        "policy": {"guidance": "Run pytest."},
+                    },
+                ),
+                {"content": "**Saved in the draft.**"},
+                {"content": "Second answer."},
+                {"content": "Clean."},
+            ]
+        )
+        app = self.app
+        with patch("harness2.tui.ChatModel", return_value=model) as provider:
+            async with app.run_test(size=(86, 24)) as pilot:
+                await self.send(pilot, "Learn a guideline")
+                self.assertTrue(provider.call_args.kwargs["on_delta"])
+                self.assertEqual(app.snapshot["draft_sequence"], 1)
+                self.assertEqual(len(app.query("Markdown")), 1)
+                await self.send(pilot, "What did you learn?")
+                self.assertIn(
+                    {"role": "user", "content": "Learn a guideline"},
+                    model.await_args.args[0],
+                )
+                await self.send(pilot, "/diff")
+                await self.send(pilot, "/save green")
+                await self.send(pilot, "/promote green")
+                self.assertEqual(self.store.head("app")["name"], "green")
+                self.assertEqual(app.snapshot["version"], "baseline")
+                await self.send(pilot, "/new")
+                self.assertEqual(app.snapshot["version"], "green")
+                self.assertFalse(app.history)
+                self.assertFalse(app.prompts)
+                await self.send(pilot, "/clean")
+                self.assertEqual(app.snapshot["spec"], baseline())
+                await self.send(pilot, "Start fresh")
+                self.assertEqual(len(model.await_args.args[0]), 2)
+                await self.send(pilot, "/resume first")
+                self.assertEqual(
+                    app.snapshot["spec"]["policy"]["guidance"], "Run pytest."
+                )
+                self.assertFalse(app.history)
+
+    async def test_multiline_history_and_command_menu(self):
+        app = self.app
+        async with app.run_test(size=(54, 16)) as pilot:
+            await pilot.press("/", "d", "i", "tab")
+            self.assertEqual(app.editor.text, "/diff ")
+            await pilot.press("enter", "up")
+            self.assertEqual(app.editor.text, "/diff")
+            await pilot.press("escape", "a", "ctrl+j", "b")
+            self.assertEqual(app.editor.text, "a\nb")
+            await pilot.press("escape", "/", "down", "tab")
+            self.assertEqual(app.editor.text, "/session ")
+            await pilot.press("escape")
+            await self.send(pilot, "/help")
+            await pilot.press("pageup")
+            await pilot.pause()
+            self.assertLess(app.chat.scroll_y, app.chat.max_scroll_y)
+            await pilot.press("ctrl+end")
+            await pilot.pause()
+            self.assertEqual(app.chat.scroll_y, app.chat.max_scroll_y)
+
+    async def test_cancel_discards_preview_and_preserves_next_prompt(self):
+        app = self.app
+        ready = asyncio.Event()
+
+        async def streaming_model(*args):
+            await app.delta("Unverified text")
+            ready.set()
+            await asyncio.Event().wait()
+
+        with patch("harness2.tui.ChatModel", return_value=streaming_model):
+            async with app.run_test() as pilot:
+                await pilot.press("a", "enter")
+                await asyncio.wait_for(ready.wait(), 2)
+                self.assertIsNotNone(app.preview)
+                await pilot.press("b", "enter", "escape")
+                await pilot.pause()
+                self.assertIsNone(app.job)
+                self.assertIsNone(app.preview)
+                self.assertFalse(app.history)
+                self.assertEqual(app.editor.text, "b")
+
+    async def test_failed_switch_keeps_current_session(self):
+        app = self.app
+        async with app.run_test() as pilot:
+            await self.send(pilot, "/new missing")
+            self.assertTrue(app.query(".error"))
+            self.assertEqual(app.snapshot["session_id"], "first")
+            self.assertEqual((await app.tools.snapshot())["session_id"], "first")
+
+    async def test_offline_demo_leaves_current_project_alone(self):
+        app = self.app
+        app.model_id = None
+        app.args.base_url = None
+        async with app.run_test() as pilot:
+            await self.send(pilot, "/demo")
+            self.assertTrue(app.query(".success"))
+            self.assertEqual(self.store.versions("app"), [])
+            self.assertEqual(app.snapshot["spec"], baseline())

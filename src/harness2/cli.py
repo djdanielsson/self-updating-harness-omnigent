@@ -5,6 +5,7 @@ import asyncio
 import difflib
 import json
 import os
+import sys
 from collections.abc import Callable
 from pathlib import Path
 
@@ -90,6 +91,18 @@ def make_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def draft_diff(snapshot: dict) -> str:
+    pinned = json.dumps(snapshot["base_spec"], indent=2, sort_keys=True) + "\n"
+    draft = json.dumps(snapshot["spec"], indent=2, sort_keys=True) + "\n"
+    diff = difflib.unified_diff(
+        pinned.splitlines(keepends=True),
+        draft.splitlines(keepends=True),
+        fromfile="pin",
+        tofile="draft",
+    )
+    return "".join(diff)
+
+
 def run_command(args: argparse.Namespace, store: "Store") -> dict | list | str | None:
     match args.command:
         case "new":
@@ -109,15 +122,7 @@ def run_command(args: argparse.Namespace, store: "Store") -> dict | list | str |
             return store.show(args.session)
         case "diff":
             snapshot = store.show(args.session)
-            pinned = json.dumps(snapshot["base_spec"], indent=2, sort_keys=True) + "\n"
-            draft = json.dumps(snapshot["spec"], indent=2, sort_keys=True) + "\n"
-            diff = difflib.unified_diff(
-                pinned.splitlines(keepends=True),
-                draft.splitlines(keepends=True),
-                fromfile="pin",
-                tofile="draft",
-            )
-            return "".join(diff)
+            return draft_diff(snapshot)
         case "revoke":
             return store.revoke(args.session)
         case "resume":
@@ -152,7 +157,13 @@ def run_command(args: argparse.Namespace, store: "Store") -> dict | list | str |
 
 def main() -> None:
     parser = make_parser()
-    args = parser.parse_args()
+    terminal = sys.stdin.isatty() and sys.stdout.isatty()
+    argv = sys.argv[1:]
+    if terminal and (not argv or (argv[0].startswith("--") and argv[0] != "--help")):
+        argv.insert(0, "tui")
+    args = parser.parse_args(argv)
+    if args.command == "tui" and not terminal:
+        parser.error("the TUI needs an interactive terminal. Use h2 run for scripts")
     from .standalone import default_database, run_task
 
     database_url = os.environ.get("H2_DATABASE_URL")
@@ -164,6 +175,11 @@ def main() -> None:
             return
         store = Store(database_url or default_database())
         try:
+            if args.command == "tui":
+                from .tui import HarnessApp
+
+                HarnessApp(args, store).run()
+                return
             if args.command == "run":
                 if not asyncio.run(run_task(args, store)):
                     parser.exit(1)

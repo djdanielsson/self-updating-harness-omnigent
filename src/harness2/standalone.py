@@ -23,6 +23,22 @@ def add_commands(commands) -> None:
         "run", help="Run a task directly against a Chat Completions model"
     )
     run.add_argument("prompt", help="Task to perform")
+    run.add_argument(
+        "--json",
+        action="store_true",
+        help="Print the result and session metadata as JSON",
+    )
+    _session_options(run)
+    tui = commands.add_parser(
+        "tui", help="Open the interactive terminal chat (default)"
+    )
+    tui.add_argument(
+        "--no-stream", action="store_true", help="Wait for complete model responses"
+    )
+    _session_options(tui)
+
+
+def _session_options(run):
     run.add_argument("--workspace", type=Path, default=Path.cwd())
     run.add_argument(
         "--project",
@@ -45,11 +61,6 @@ def add_commands(commands) -> None:
         "--catalog", type=Path, help="Trusted JSON file of approved checks to execute"
     )
     run.add_argument("--max-turns", type=int, default=12)
-    run.add_argument(
-        "--json",
-        action="store_true",
-        help="Print the result and session metadata as JSON",
-    )
     identity = run.add_mutually_exclusive_group()
     identity.add_argument("--session", help="Name a fresh session (default: generated)")
     identity.add_argument(
@@ -74,7 +85,7 @@ def default_database() -> str:
     return str(URL.create("sqlite", database=str(directory / "state.sqlite3")))
 
 
-def _binding(
+def bind_session(
     args: argparse.Namespace, store: Store, project: str, checks: list[str]
 ) -> dict:
     if args.resume is not None:
@@ -113,17 +124,9 @@ def describe_event(event: dict) -> str:
     return ""
 
 
-async def run_task(args: argparse.Namespace, store: Store) -> bool:
-    from .provider import ChatModel
-    from .runtime import run_agent
-    from .workspace import WorkspaceTools
-
-    if not args.prompt.strip() or not 1 <= args.max_turns <= 60:
-        raise ValueError("provide a task and a turn limit between 1 and 60")
-    if not args.model or not args.base_url:
-        raise ValueError(
-            "set H2_BASE_URL and H2_MODEL, or run 'h2 demo' for the offline test"
-        )
+def workspace_settings(args: argparse.Namespace) -> tuple[Path, dict, str]:
+    if not 1 <= args.max_turns <= 60:
+        raise ValueError("provide a turn limit between 1 and 60")
     workspace = args.workspace.expanduser().resolve(strict=True)
     if not workspace.is_dir():
         raise ValueError("workspace must be a directory")
@@ -144,10 +147,25 @@ async def run_task(args: argparse.Namespace, store: Store) -> bool:
     project = (
         args.project or "workspace-" + sha256(os.fsencode(workspace)).hexdigest()[:20]
     )
+    return workspace, catalog, project
+
+
+async def run_task(args: argparse.Namespace, store: Store) -> bool:
+    from .provider import ChatModel
+    from .runtime import run_agent
+    from .workspace import WorkspaceTools
+
+    if not args.prompt.strip():
+        raise ValueError("provide a task")
+    if not args.model or not args.base_url:
+        raise ValueError(
+            "set H2_BASE_URL and H2_MODEL, or run 'h2 demo' for the offline test"
+        )
+    workspace, catalog, project = workspace_settings(args)
     model = ChatModel(
         base_url=args.base_url, model=args.model, api_key=os.getenv("H2_API_KEY")
     )
-    grant = _binding(args, store, project, sorted(catalog))
+    grant = bind_session(args, store, project, sorted(catalog))
     session = LocalSession(store, grant)
     if not args.json:
         print(

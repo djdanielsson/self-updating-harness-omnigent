@@ -1,0 +1,566 @@
+"""A small, keyboard-first terminal chat over the standalone Harness² runtime."""
+
+import argparse
+import asyncio
+import json
+import os
+import re
+from pathlib import Path
+from time import monotonic
+
+from rich.syntax import Syntax
+from rich.text import Text
+from sqlalchemy.exc import SQLAlchemyError
+from textual import events
+from textual.app import App, ComposeResult
+from textual.binding import Binding
+from textual.containers import Horizontal, VerticalScroll
+from textual.widgets import Markdown, Static, TextArea
+
+from .cli import draft_diff
+from .demo import demonstrate
+from .provider import ChatModel
+from .runtime import MAX_CONTEXT_MESSAGES, run_agent
+from .sessions import LocalSession
+from .standalone import bind_session, workspace_settings
+from .store import Store
+from .workspace import WorkspaceTools
+
+_COMMANDS = {
+    "/help": "List commands and shortcuts",
+    "/session": "Show the current session and draft",
+    "/diff": "Compare the draft with its starting version",
+    "/save": "NAME   Save this draft as an immutable version",
+    "/versions": "List versions and the project default",
+    "/promote": "NAME   Set the default for future sessions",
+    "/new": "[VERSION]   Start at the project default or a saved version",
+    "/clean": "Start a fresh session at the empty baseline",
+    "/resume": "ID   Reopen a session draft with fresh chat",
+    "/model": "[ID]   Show or switch the model at this endpoint",
+    "/clear": "Clear chat while keeping the harness",
+    "/demo": "Run the offline example in a temporary checkout",
+    "/quit": "Close Harness²",
+}
+_CONTROL = re.compile(r"[\x00-\x08\x0b-\x1f\x7f-\x9f]")
+_ACCENT = "#74d8c1"
+_MUTED = "#99a4b2"
+
+
+def _plain(text: str) -> str:
+    """Strip terminal controls from provider output, paths and session labels."""
+    return _CONTROL.sub("", text)
+
+
+class Composer(TextArea):
+    """Compose a message. A pasted block stays editable until submitted."""
+
+    def on_key(self, event: events.Key) -> None:
+        key = event.key
+        app = self.app
+        if key == "enter":
+            app.submit()
+        elif key in {"ctrl+j", "shift+enter", "alt+enter"}:
+            self.insert("\n")
+        elif key in {"up", "down"} and app.choices:
+            app.choose(-1 if key == "up" else 1)
+        elif key == "tab" and app.choices:
+            app.complete()
+        elif key in {"up", "down"} and "\n" not in self.text:
+            app.recall(-1 if key == "up" else 1)
+        else:
+            return
+        event.prevent_default()
+        event.stop()
+
+
+class HarnessApp(App):
+    """One terminal workspace, with a fresh conversation per session binding."""
+
+    ENABLE_COMMAND_PALETTE = False
+    TITLE = "Harness²"
+    BINDINGS = (
+        Binding("ctrl+c,escape", "interrupt", priority=True),
+        Binding("ctrl+d", "close", priority=True),
+        Binding("pageup", "scroll(-1)", priority=True),
+        Binding("pagedown", "scroll(1)", priority=True),
+        Binding("ctrl+end", "latest", priority=True),
+    )
+    CSS = """
+    Screen { background: #16191e; color: #e2e6eb; }
+    #bar { height: 1; margin: 1 2 0 2; }
+    #name { width: 1fr; height: 1; }
+    #pin { width: auto; max-width: 50%; color: #adbac9; height: 1; }
+    #chat { padding: 0 2 1 2; scrollbar-size: 1 1; scrollbar-color: #546271;
+            scrollbar-background: #16191e; }
+    #chat > Static { height: auto; }
+    .message { margin-top: 1; }
+    .user { background: #202a31; color: #e0f5ee; padding: 0 1; border-left: thick #74d8c1; }
+    .note { color: #a4adbb; }
+    .warning { color: #f4be74; }
+    .error { color: #ff928c; }
+    .success { color: #74d8c1; }
+    .tool { color: #aab7c6; padding-left: 1; }
+    .preview { color: #bac4d0; }
+    Markdown { background: transparent; padding: 0; margin: 1 0 0 0; color: #e2e6eb; }
+    Markdown MarkdownFence { background: #20262f; margin: 0; padding: 0 1; }
+    Markdown MarkdownH1, Markdown MarkdownH2 { border: none; padding: 0; color: #74d8c1; }
+    #choices { margin: 0 2; padding: 0 1; height: auto; max-height: 40%;
+               background: #20272e; }
+    #activity { height: 1; padding: 0 2; color: #74d8c1; }
+    #entry { margin: 0 1; height: auto; border-top: solid #46736e;
+             border-bottom: solid #34434a; }
+    #chevron { width: 3; height: 1; text-align: center; color: #74d8c1; text-style: bold; }
+    #prompt { height: auto; min-height: 1; max-height: 6; padding: 0; border: none;
+              scrollbar-size: 1 1; background: transparent; color: #f6f7fa; }
+    #prompt:focus { border: none; }
+    #prompt .text-area--placeholder { color: #8b95a4; }
+    #footer { margin: 0 2; height: 1; color: #99a4b2; }
+    #model { width: 1fr; height: 1; }
+    #hints { width: auto; height: 1; }
+    """
+
+    def __init__(self, args: argparse.Namespace, store: Store):
+        super().__init__()
+        self.args = args
+        self.store = store
+        self.workspace, self.catalog, self.project = workspace_settings(args)
+        self.model_id = args.model
+        self.history: list[dict] = []
+        self.prompts: list[str] = []
+        self.position = 0
+        self.unsent = ""
+        self.choices: list[str] = []
+        self.choice = 0
+        self.job: asyncio.Task | None = None
+        self.preview: Static | None = None
+        self.partial = ""
+        self.tool_row: Static | None = None
+        self.activity = ""
+        self.started = 0.0
+        self._bind(args)
+
+    def _bind(self, options: argparse.Namespace) -> None:
+        grant = bind_session(options, self.store, self.project, sorted(self.catalog))
+        session = LocalSession(self.store, grant)
+        self.tools = WorkspaceTools(
+            workspace=self.workspace,
+            catalog=self.catalog,
+            session=session,
+            allow_write=self.args.write,
+        )
+        self.snapshot = session.inspect()
+        self.head = self.store.head(self.project)
+        self.history.clear()
+        self.prompts.clear()
+        self.position = 0
+        self.unsent = ""
+
+    def compose(self) -> ComposeResult:
+        folder = str(self.workspace)
+        if self.workspace.is_relative_to(Path.home()):
+            folder = str(Path("~") / self.workspace.relative_to(Path.home()))
+        with Horizontal(id="bar"):
+            yield Static(
+                Text.assemble(
+                    ("Harness²  ", f"bold {_ACCENT}"), (_plain(folder), _MUTED)
+                ),
+                id="name",
+            )
+            yield Static(id="pin", markup=False)
+        yield VerticalScroll(id="chat", can_focus=False)
+        yield Static(id="choices", markup=False)
+        yield Static(id="activity", markup=False)
+        with Horizontal(id="entry"):
+            yield Static("›", id="chevron")
+            yield Composer(
+                id="prompt",
+                highlight_cursor_line=False,
+                placeholder="Ask about this codebase or type / for commands",
+            )
+        with Horizontal(id="footer"):
+            yield Static(id="model", markup=False)
+            yield Static(id="hints", markup=False)
+
+    def on_mount(self) -> None:
+        self.chat = self.query_one("#chat", VerticalScroll)
+        self.editor = self.query_one(Composer)
+        self.menu = self.query_one("#choices", Static)
+        self.menu.display = False
+        self.chat.anchor()
+        self.editor.focus()
+        self.refresh_status()
+        self.set_interval(0.12, self.tick)
+        self.session_label()
+        if not self.model_id or not self.args.base_url:
+            self.line(
+                "Try /demo offline. For live chat, launch with H2_BASE_URL and H2_MODEL set.",
+                "warning message",
+            )
+        else:
+            self.line(
+                "Type a task to begin. Use /help for shortcuts and /session to inspect the harness.",
+                "note",
+            )
+
+    def session_label(self) -> None:
+        s = self.snapshot
+        name = self.args.project or self.workspace.name
+        self.line(f"{name}  ·  {s['mode']}  ·  {s['session_id']}", "note message")
+
+    def refresh_status(self) -> None:
+        s = self.snapshot
+        pin = s["version"] + (" *" if s["spec"] != s["base_spec"] else "")
+        if s["frozen"]:
+            pin += " · frozen"
+        access = "write" if self.args.write else "read only"
+        self.query_one("#pin", Static).update(_plain(f"{pin}  ·  {access}"))
+        self.query_one("#model", Static).update(
+            _plain(self.model_id or "No model configured")
+        )
+        self._hints()
+
+    def _hints(self) -> None:
+        if self.job:
+            hint = "Esc cancel"
+        elif self.size.width < 66:
+            hint = "/ help"
+        else:
+            hint = "Enter send   Ctrl+J newline   / commands"
+        self.query_one("#hints", Static).update(hint)
+
+    def on_resize(self) -> None:
+        if hasattr(self, "editor"):
+            self._hints()
+
+    def line(self, content: str, style: str = "note message") -> Static:
+        item = Static(_plain(content), markup=False, classes=style)
+        self.chat.mount(item)
+        return item
+
+    def tick(self) -> None:
+        if self.job:
+            elapsed = monotonic() - self.started
+            dot = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"[int(elapsed * 9) % 10]
+            self.query_one("#activity", Static).update(
+                f"{dot}  {self.activity}  {elapsed:.0f}s"
+            )
+
+    def on_text_area_changed(self, event: TextArea.Changed) -> None:
+        value = event.text_area.text
+        matches = (
+            [c for c in _COMMANDS if c.startswith(value)]
+            if value.startswith("/")
+            else []
+        )
+        if self.choices != matches:
+            self.choices = matches
+            self.choice = 0
+            self.choose(0)
+
+    def choose(self, step: int) -> None:
+        self.menu.display = bool(self.choices)
+        if not self.choices:
+            return
+        self.choice = (self.choice + step) % len(self.choices)
+        count = max(1, min(6, self.size.height // 3))
+        start = max(0, self.choice - count + 1)
+        rows = Text()
+        for index, command in enumerate(self.choices[start : start + count], start):
+            if index > start:
+                rows.append("\n")
+            selected = index == self.choice
+            rows.append(
+                ("› " if selected else "  ") + command.ljust(12),
+                style=f"bold {_ACCENT}" if selected else _MUTED,
+            )
+            rows.append(_COMMANDS[command], style="bold" if selected else _MUTED)
+        rows.no_wrap = True
+        rows.overflow = "ellipsis"
+        self.menu.update(rows)
+
+    def enter_text(self, value: str) -> None:
+        self.editor.load_text(value)
+        self.editor.move_cursor(self.editor.document.end)
+
+    def complete(self) -> None:
+        self.enter_text(self.choices[self.choice] + " ")
+
+    def recall(self, step: int) -> None:
+        if self.position == len(self.prompts):
+            self.unsent = self.editor.text
+        self.position = min(len(self.prompts), max(0, self.position + step))
+        self.enter_text(
+            self.unsent
+            if self.position == len(self.prompts)
+            else self.prompts[self.position]
+        )
+
+    def action_scroll(self, direction: int) -> None:
+        self.chat.scroll_relative(
+            y=direction * max(1, self.chat.size.height - 2), animate=False
+        )
+
+    def action_latest(self) -> None:
+        self.chat.anchor()
+
+    def action_interrupt(self) -> None:
+        if self.job:
+            self.job.cancel()
+        elif self.editor.text:
+            self.enter_text("")
+            self.position = len(self.prompts)
+        else:
+            self.editor.focus()
+
+    def action_close(self) -> None:
+        if self.job:
+            self.action_interrupt()
+        else:
+            self.exit()
+
+    def submit(self) -> None:
+        prompt = self.editor.text.strip()
+        if not prompt or self.job:
+            return
+        if self.choices and prompt not in _COMMANDS and prompt.startswith("/"):
+            self.complete()
+            return
+        self.prompts = [*self.prompts[-99:], prompt]
+        self.position = len(self.prompts)
+        self.enter_text("")
+        self.chat.anchor()
+        self.started = monotonic()
+        self.activity = "Working"
+        self.job = asyncio.create_task(self._handle(prompt))
+        self.job.add_done_callback(self.finished)
+        self._hints()
+
+    def finished(self, task: asyncio.Task) -> None:
+        self.job = None
+        if not self.is_running:
+            return
+        self.drop_preview()
+        self.tool_row = None
+        self.query_one("#activity", Static).update("")
+        if task.cancelled():
+            self.line(
+                "Cancelled. Earlier edits and draft changes are kept.",
+                "warning message",
+            )
+        elif error := task.exception():
+            if isinstance(error, ValueError):
+                message = str(error)
+            elif isinstance(error, SQLAlchemyError):
+                message = "Database operation failed."
+            else:
+                message = f"Task stopped ({type(error).__name__})."
+            self.line(message, "error message")
+        self.refresh_status()
+        self.editor.focus()
+
+    async def on_unmount(self) -> None:
+        if self.job:
+            self.job.cancel()
+            await asyncio.gather(self.job, return_exceptions=True)
+
+    async def _handle(self, prompt: str) -> None:
+        if prompt.startswith("/"):
+            name, _, value = prompt.partition(" ")
+            await self.command(name, value.strip())
+            return
+        if not self.model_id or not self.args.base_url:
+            self.line(
+                "Set H2_BASE_URL and H2_MODEL before launch, or try /demo. ↑ recalls your prompt.",
+                "warning message",
+            )
+            return
+        model = self.make_model(self.model_id)
+        self.line(prompt, "message user")
+        try:
+            result = await run_agent(
+                model=model,
+                tools=self.tools,
+                prompt=prompt,
+                history=self.history,
+                max_turns=self.args.max_turns,
+                on_event=self.report,
+            )
+        finally:
+            self.snapshot = await self.tools.snapshot()
+        self.drop_preview()
+        if result["status"] == "completed":
+            self.history.extend(
+                [
+                    {"role": "user", "content": prompt},
+                    {"role": "assistant", "content": result["text"]},
+                ]
+            )
+            self.history = self.history[-MAX_CONTEXT_MESSAGES:]
+            await self.chat.mount(Markdown(_plain(result["text"]), open_links=False))
+        else:
+            self.line("Blocked · " + result["text"], "error message")
+
+    def make_model(self, model_id: str) -> ChatModel:
+        return ChatModel(
+            base_url=self.args.base_url,
+            model=model_id,
+            api_key=os.getenv("H2_API_KEY"),
+            on_delta=None if self.args.no_stream else self.delta,
+        )
+
+    async def delta(self, chunk: str) -> None:
+        if self.preview is None:
+            self.preview = self.line("", "preview message")
+        self.activity = "Drafting · unverified"
+        self.partial += _plain(chunk)
+        self.preview.update(self.partial)
+
+    def drop_preview(self) -> None:
+        if self.preview is not None:
+            self.preview.remove()
+            self.preview = None
+            self.partial = ""
+
+    async def report(self, event: dict) -> None:
+        kind = event["type"]
+        if kind == "request":
+            self.activity = f"Thinking · turn {event['turn']}"
+        elif kind == "tool":
+            self.drop_preview()
+            self.activity = event["name"]
+            label = event["name"] + "  " + event.get("path", "")
+            self.tool_row = self.line("· " + label, "tool")
+        elif kind == "tool_result":
+            ok = event["ok"]
+            label = event.get("summary") or event["name"]
+            if path := event.get("path"):
+                label += "  " + path
+            if error := event.get("error"):
+                label += "  ·  " + error
+            if ok and event["name"] in {"propose_patch", "revert"}:
+                label += "  ·  /diff to review"
+            row = self.tool_row or self.line("", "tool")
+            row.update(
+                Text(
+                    _plain(("✓ " if ok else "× ") + label),
+                    style=_MUTED if ok else "#ff928c",
+                )
+            )
+            self.tool_row = None
+        elif kind == "planning":
+            self.drop_preview()
+            self.line("Plan  " + event["text"])
+        elif kind == "policy":
+            self.snapshot = await self.tools.snapshot()
+            self.refresh_status()
+        elif kind == "checks":
+            self.drop_preview()
+        elif kind == "repair":
+            self.line("Repairing after failed checks", "warning")
+        for item in event.get("receipts", []):
+            self.line(
+                ("✓ " if item["ok"] else "× ") + item["name"],
+                "success" if item["ok"] else "error",
+            )
+
+    async def command(self, name: str, value: str) -> None:
+        if name not in _COMMANDS:
+            raise ValueError("Unknown command. Type /help to see the list.")
+        if name in {"/save", "/resume", "/promote"} and not value:
+            raise ValueError(f"Usage  {name} " + _COMMANDS[name])
+        if value and name not in {"/save", "/resume", "/promote", "/new", "/model"}:
+            raise ValueError(f"{name} takes no arguments.")
+        s = self.snapshot
+        match name:
+            case "/quit":
+                self.exit()
+            case "/help":
+                self.line(
+                    "\n".join(f"{cmd:12}{desc}" for cmd, desc in _COMMANDS.items())
+                    + "\n\n↑ ↓ history or selection   Tab complete   Ctrl+J newline\nPgUp PgDn scroll   Ctrl+End latest   Esc cancel   Ctrl+D exit"
+                )
+            case "/clear":
+                self.history.clear()
+                self.prompts.clear()
+                self.position = 0
+                await self.chat.remove_children()
+                self.line("Chat cleared. Harness kept.")
+            case "/demo":
+                self.activity = "Offline demo"
+
+                def output(text):
+                    style = (
+                        "error"
+                        if "FAIL" in text
+                        else "success"
+                        if "PASS" in text
+                        else "note"
+                    )
+                    self.line(text, style)
+
+                await demonstrate(output)
+            case "/model":
+                if value:
+                    if not self.args.base_url:
+                        raise ValueError("Set H2_BASE_URL before starting Harness².")
+                    self.make_model(value)
+                    self.model_id = value
+                self.line("Model  " + (self.model_id or "unset"))
+            case "/session":
+                self.snapshot = s = await self.tools.snapshot()
+                self.line(
+                    f"{self.project}  ·  {s['session_id']}\n{s['mode']}  ·  {s['version']}  ·  {s['accepted_patches']}/2 patches\n"
+                    + json.dumps(s["spec"], ensure_ascii=False, indent=2)
+                )
+            case "/diff":
+                self.snapshot = await self.tools.snapshot()
+                diff = draft_diff(self.snapshot)
+                if diff:
+                    self.chat.mount(
+                        Static(
+                            Syntax(
+                                _plain(diff),
+                                "diff",
+                                word_wrap=True,
+                                background_color="default",
+                            ),
+                            classes="message",
+                        )
+                    )
+                else:
+                    self.line("No changes to this harness.")
+            case "/versions":
+                self.head = self.store.head(self.project)
+                rows = [
+                    f"Default  {self.head['name']}  ·  generation {self.head['generation']}"
+                ]
+                rows.extend(
+                    f"{v['name']}   {v['digest'][:12]}"
+                    for v in self.store.versions(self.project)
+                )
+                self.line("\n".join(rows))
+            case "/save":
+                self.store.save(s["session_id"], value, s["digest"])
+                self.line(
+                    f"Saved {value}  ·  /promote {value} to make it the project default.",
+                    "success message",
+                )
+            case "/promote":
+                self.head = self.store.promote(
+                    self.project, value, self.head["generation"]
+                )
+                self.line(
+                    f"New project sessions now start at {value}. Current session unchanged.",
+                    "success message",
+                )
+            case "/clean" | "/new" | "/resume":
+                options = argparse.Namespace(**vars(self.args))
+                options.session = None
+                options.clean = name == "/clean"
+                options.version = value if name == "/new" and value else None
+                options.resume = value if name == "/resume" else None
+                if options.resume:
+                    options.frozen = False
+                self._bind(options)
+                await self.chat.remove_children()
+                self.session_label()

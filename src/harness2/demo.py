@@ -76,11 +76,11 @@ async def _script(messages: list[dict], tools: list[dict]) -> dict:
     return {"role": "assistant", "content": "Repaired the invoice amount."}
 
 
-async def demonstrate() -> None:
+async def demonstrate(write=print) -> None:
     from .runtime import run_agent
     from .workspace import WorkspaceTools
 
-    print("Harness² offline demo · scripted model replies · real file edits and checks")
+    write("Harness² offline demo · scripted model replies · real file edits and checks")
     with tempfile.TemporaryDirectory(prefix="harness2-") as directory:
         root = Path(directory)
         workspace = root / "app"
@@ -109,7 +109,7 @@ async def demonstrate() -> None:
             if event["type"] == "checks":
                 checks.extend(row["ok"] for row in event["receipts"])
             if line := describe_event(event):
-                print("  " + line)
+                write("  " + line)
 
         store = Store(str(URL.create("sqlite", database=str(root / "demo.db"))))
         try:
@@ -123,7 +123,7 @@ async def demonstrate() -> None:
                     allow_write=name == "learn",
                 )
 
-            print(
+            write(
                 "1. Learn a rule. The starting invoice contains a string instead of an integer."
             )
             learn = start("learn", "clean")
@@ -141,7 +141,7 @@ async def demonstrate() -> None:
                 raise RuntimeError(
                     "Demo failed to verify the repair: " + result["text"]
                 )
-            print("2. Save the verified draft and promote it in a disposable database.")
+            write("2. Save the verified draft and promote it in a disposable database.")
             store.save("learn", "invoice-v1", (await learn.snapshot())["digest"])
             store.promote("billing", "invoice-v1", 0)
             invoice.write_text('{"amount_minor": 1375}', encoding="utf-8")
@@ -151,8 +151,8 @@ async def demonstrate() -> None:
             fresh = await clean.verify()
             if len(inherited) != 1 or not inherited[0]["ok"] or fresh:
                 raise RuntimeError("Demo failed to isolate clean and project versions")
-            print("3. New Project session → invoice-v1 · 1 check passed")
-            print("   New Clean session   → baseline   · 0 checks")
+            write("3. New Project session → invoice-v1 · 1 check passed")
+            write("   New Clean session   → baseline   · 0 checks")
         finally:
             store.close()
-    print("PASS · Temporary workspace and database removed.")
+    write("PASS · Temporary workspace and database removed.")

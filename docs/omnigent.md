@@ -27,7 +27,7 @@ Ask it to inspect its draft, call `propose_patch` with a project guideline and t
 1. [Deploy the controller](deployment.md) and use `h2 new` on its trusted side with the **actual Omnigent session ID** before sending the first task. Select the project, clean or saved starting point there. Use a catalog containing `{}` for guidance-only drafts.
 2. Supply `H2_URL` and `H2_TOKEN_FILE` to the runner. Mount just this session's capability outside the checkout. A trusted provisioner may instead set `H2_BINDINGS_DIR` with a file named `SESSION_ID.token`. Expose only authorized files. Missing grants, session mismatches and mismatched check IDs fail the turn.
 3. Set `H2_CATALOG` to the protected runner catalog for checks. The spawn builder passes the resolved workspace. `H2_WORKSPACE` is a fallback when the runner has no working directory override. Checks run in the runner process environment with a restricted child environment. Use a runner isolated at the container or VM level. The adapter rejects nonempty catalogs under an additional inner Omnigent sandbox because the check subprocess would run outside that boundary.
-4. On the controller, use `h2 diff SESSION_ID`, `h2 show SESSION_ID`, `h2 save` and `h2 promote` as in the [standalone example](../README.md#keep-a-harness-for-one-app). For a clean comparison, provision another Omnigent session and bind it with `--clean --frozen`.
+4. On the controller, use `h2 diff SESSION_ID`, `h2 show SESSION_ID`, `h2 save` and `h2 promote` as in the [standalone example](../README.md#save-a-harness-from-the-shell). For a clean comparison, provision another Omnigent session and bind it with `--clean --frozen`.
 
 ## Podman and K3s
 

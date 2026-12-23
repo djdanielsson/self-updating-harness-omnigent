@@ -5,6 +5,7 @@ import re
 
 from .config import unique_properties
 from .provider import ProviderError
+from .workspace import _FILE_TOOLS, _path_parts
 
 MAX_CONTEXT_BYTES = 256 * 1024
 MAX_CONTEXT_MESSAGES = 60
@@ -17,6 +18,41 @@ _TOOL_NAME = re.compile(r"[A-Za-z0-9_-]{1,64}")
 _CALL_ID = re.compile(r"[A-Za-z0-9_.:-]{1,128}")
 _DIGEST = re.compile(r"[a-f0-9]{64}")
 _CHECK_NAME = re.compile(r"[a-z][a-z0-9_-]*(?:\.[a-z][a-z0-9_-]*)*")
+_UNKNOWN_TOOL = "Unknown tool. Use an advertised function name."
+_INVALID_ARGUMENTS = (
+    "Tool arguments must be a valid JSON object with unique properties."
+)
+_TOOL_FAILED = "Tool execution failed."
+_INVALID_RESULT = "Tool returned an invalid result."
+# Only fixed messages are suitable for the activity feed. Some validation errors
+# include model-supplied values or details received from the session service.
+_VISIBLE_TOOL_ERRORS = frozenset(
+    {
+        _UNKNOWN_TOOL,
+        _INVALID_ARGUMENTS,
+        _TOOL_FAILED,
+        "invalid tool argument fields",
+        "invalid workspace-relative path",
+        "invalid or protected workspace path",
+        "workspace path does not exist",
+        "workspace path is inaccessible or has an unsupported type",
+        "workspace file already exists",
+        "workspace file digest is stale",
+        "old content must match exactly once",
+        "patch base is stale",
+        "proposal leaves the draft unchanged",
+        "session is frozen or has reached its patch limit",
+        "draft changed before revert",
+        "there is no previous draft to revert to",
+    }
+)
+_TOOL_SUMMARIES = {
+    "create_file": "Created file",
+    "edit_file": "Edited file",
+    "inspect": "Inspected harness draft",
+    "propose_patch": "Updated harness draft",
+    "revert": "Reverted harness draft",
+}
 
 _SYSTEM = (
     "You are the Harness² assistant. Work on the user's task using the provided tools. "
@@ -239,22 +275,69 @@ def _receipts(receipts: object, allowed: list[str]) -> list[dict]:
 
 def _tool_output(result: dict) -> str:
     if not isinstance(result, dict):
-        return _json({"error": "Tool returned an invalid result."})
+        return _json({"error": _INVALID_RESULT})
     try:
         content = _json(result)
     except (ValueError, TypeError, RecursionError):
-        return _json({"error": "Tool returned an invalid result."})
+        return _json({"error": _INVALID_RESULT})
     if len(content) <= MAX_TOOL_OUTPUT_BYTES:
         return content
     preview = content[: MAX_TOOL_OUTPUT_BYTES // 2]
     return _json({"truncated": True, "preview": preview})
 
 
-async def _dispatch(call: dict, tools, names: set[str], emit) -> dict:
+def _tool_path(name: str, arguments: dict) -> dict:
+    if name not in _FILE_TOOLS:
+        return {}
+    path = arguments.get("path", "." if name == "list_files" else None)
+    if name != "list_files" or path != ".":
+        try:
+            _path_parts(path)
+        except ValueError:
+            return {}
+    return {"path": path}
+
+
+def _tool_activity(result: object, activity: dict, allowed: list[str]) -> dict:
+    event = {**activity, "type": "tool_result", "ok": True}
+    if not isinstance(result, dict):
+        return {**event, "ok": False, "error": _INVALID_RESULT}
+    if "error" in result:
+        error = result["error"]
+        if not isinstance(error, str) or error not in _VISIBLE_TOOL_ERRORS:
+            error = _TOOL_FAILED
+        return {**event, "ok": False, "error": error}
+
+    name = event["name"]
+    if name == "run_checks":
+        try:
+            receipts = _receipts(result["receipts"], allowed)
+        except (KeyError, TypeError, ValueError):
+            return {**event, "ok": False, "error": _INVALID_RESULT}
+        return {**event, "ok": all(row["ok"] for row in receipts), "receipts": receipts}
+    if name == "read_file":
+        event["summary"] = (
+            "Read file excerpt" if result.get("truncated") is True else "Read file"
+        )
+    elif name == "list_files" and isinstance(result.get("entries"), list):
+        count = len(result["entries"])
+        unit = "entry" if count == 1 else "entries"
+        event["summary"] = f"Listed {count} {unit}"
+    elif name in _TOOL_SUMMARIES:
+        event["summary"] = _TOOL_SUMMARIES[name]
+    return event
+
+
+async def _dispatch(
+    call: dict, tools, names: set[str], allowed: list[str], emit
+) -> dict:
     function = call["function"]
     name = function["name"]
+    activity = {"type": "tool", "name": name}
     if name not in names:
-        return {"error": "Unknown tool. Use an advertised function name."}
+        result = {"error": _UNKNOWN_TOOL}
+        await emit(_tool_activity(result, activity, allowed))
+        return result
     try:
         arguments = json.loads(
             function["arguments"], object_pairs_hook=unique_properties
@@ -263,17 +346,20 @@ async def _dispatch(call: dict, tools, names: set[str], emit) -> dict:
             raise TypeError("Tool arguments must be a JSON object")
         _json(arguments)
     except (ValueError, TypeError, RecursionError):
-        return {
-            "error": "Tool arguments must be a valid JSON object with unique properties."
-        }
-    await emit({"type": "tool", "name": name})
+        result = {"error": _INVALID_ARGUMENTS}
+        await emit(_tool_activity(result, activity, allowed))
+        return result
+    activity.update(_tool_path(name, arguments))
+    await emit(dict(activity))
     try:
-        return await tools.call(name, arguments)
+        result = await tools.call(name, arguments)
     except ValueError as exc:
         # Workspace tools use ValueError for curated validation failures.
-        return {"error": str(exc)[:320]}
+        result = {"error": str(exc)[:320]}
     except Exception:  # noqa: BLE001 - keep provider and tool internals private
-        return {"error": "Tool execution failed."}
+        result = {"error": _TOOL_FAILED}
+    await emit(_tool_activity(result, activity, allowed))
+    return result
 
 
 def _check_summary(receipts: list[dict]) -> str:
@@ -359,6 +445,7 @@ async def run_agent(
                 {"role": "user", "content": f"Session guidance:\n{guidance}"}
             )
         messages = _context(initial, user, old, work, limit)
+        await emit({"type": "request", "turn": turn})
         try:
             reply = await model(messages, [] if planning_turn else schemas)
         except ProviderError as exc:
@@ -378,12 +465,12 @@ async def run_agent(
                 )
             planned = True
             work.append([assistant])
-            await emit({"type": "planning"})
+            await emit({"type": "planning", "text": assistant["content"]})
             continue
         if calls:
             exchange = [assistant]
             for call in calls:
-                result = await _dispatch(call, tools, names, emit)
+                result = await _dispatch(call, tools, names, allowed, emit)
                 exchange.append(
                     {
                         "role": "tool",
