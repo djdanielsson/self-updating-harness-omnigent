@@ -1,17 +1,17 @@
-"""Owner commands for the trusted side of an installation."""
+"""Run Harness² directly and manage saved harness revisions."""
 
 import argparse
+import asyncio
 import difflib
 import json
 import os
 from collections.abc import Callable
 from pathlib import Path
-from typing import TYPE_CHECKING
+
+from sqlalchemy.exc import SQLAlchemyError
 
 from .config import load_catalog
-
-if TYPE_CHECKING:
-    from .store import Store
+from .store import Store
 
 
 def write_capability(path: Path, issue: Callable[[], dict]) -> dict:
@@ -32,6 +32,9 @@ def make_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="h2", description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
 
+    from .standalone import add_commands
+
+    add_commands(commands)
     new = commands.add_parser("new", help="Bind a newly provisioned Omnigent session")
     new.add_argument("project")
     new.add_argument("--session", required=True, metavar="ID")
@@ -132,9 +135,14 @@ def run_command(args: argparse.Namespace, store: "Store") -> dict | list | str |
         case "promote" | "restore":
             return store.promote(args.project, args.name, args.generation)
         case "serve":
-            import uvicorn
+            try:
+                import uvicorn
 
-            from .server import create_app
+                from .server import create_app
+            except ImportError:
+                raise ValueError(
+                    "install harness2-omnigent[controller] to serve HTTP"
+                ) from None
 
             uvicorn.run(
                 create_app(store), host=args.host, port=args.port, access_log=False
@@ -145,27 +153,41 @@ def run_command(args: argparse.Namespace, store: "Store") -> dict | list | str |
 def main() -> None:
     parser = make_parser()
     args = parser.parse_args()
+    from .standalone import default_database, run_task
+
     database_url = os.environ.get("H2_DATABASE_URL")
-    if not database_url:
-        parser.exit(2, "h2: set H2_DATABASE_URL on the trusted controller\n")
     try:
-        from sqlalchemy.exc import SQLAlchemyError
-    except ModuleNotFoundError:
-        parser.exit(1, "h2: install harness2-omnigent[controller] for owner commands\n")
+        if args.command == "demo":
+            from .demo import demonstrate
 
-    from .store import Store
-
-    try:
-        store = Store(database_url)
+            asyncio.run(demonstrate())
+            return
+        store = Store(database_url or default_database())
         try:
+            if args.command == "run":
+                if not asyncio.run(run_task(args, store)):
+                    parser.exit(1)
+                return
             result = run_command(args, store)
         finally:
             store.close()
     except SQLAlchemyError:
         parser.exit(1, "h2: database operation failed\n")
-    except (ValueError, OSError) as exc:
+    except KeyboardInterrupt:
+        parser.exit(130, "h2: interrupted\n")
+    except (ValueError, OSError, RuntimeError) as exc:
         parser.exit(1, f"h2: {exc}\n")
     if isinstance(result, str):
         print(result, end="")
     elif result is not None:
         print(json.dumps(result, indent=2, sort_keys=True))
+
+
+def companion_main() -> None:
+    try:
+        from .companion import main as start
+    except ModuleNotFoundError as exc:
+        if exc.name != "mcp":
+            raise
+        raise SystemExit("Install harness2-omnigent[companion] to run h2-mcp") from None
+    start()

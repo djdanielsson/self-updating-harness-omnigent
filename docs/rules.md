@@ -1,10 +1,10 @@
 # Harness² rules and checks
 
-A schema 1 snapshot is a JSON object with exactly `schema` and `rules`. The shipped baseline is `{"schema":1,"rules":[]}`. Its digest is SHA-256 over compact JSON with sorted object keys, ASCII escaping, no extra whitespace and no trailing newline. Rule, pattern and action list order is preserved.
+A schema 1 snapshot is a JSON object with required `schema` and `rules` and an optional `policy`. The shipped baseline is `{"schema":1,"rules":[]}`. Its digest is SHA-256 over compact JSON with sorted object keys, ASCII escaping, no extra whitespace and no trailing newline. Rule, pattern and action list order is preserved.
 
 ## Propose a rule
 
-A patch has three fields. `schema` is the integer `1`, `base` is the lowercase SHA-256 hex digest of the current snapshot, and `add_rules` contains one to eight new rules. The billing patch uses the baseline digest and calls two checks already registered by the operator. [Billing patch](../examples/billing/patch.json)
+A patch must supply `schema`, `base` and at least one of `add_rules` or `policy`. `schema` is the integer `1`, `base` is the lowercase SHA-256 hex digest of the current snapshot, and `add_rules` contains one to eight new rules. The billing patch uses the baseline digest and calls two checks already registered by the operator. [Billing patch](../examples/billing/patch.json)
 
 ```json
 {
@@ -31,7 +31,25 @@ A patch has three fields. `schema` is the integer `1`, `base` is the lowercase S
 
 Patterns are case-sensitive and match complete Git-root-relative POSIX paths. `*` matches zero or more characters within a component, `?` matches one character within a component, and a whole component of `**` matches zero or more components. `packages/money/**` matches files directly inside `packages/money` and files in its subdirectories. Patterns are limited to 256 characters and 32 components. Absolute paths, empty components, `.` and `..`, colons, backslashes, brackets and control characters are rejected.
 
-The interpreter validates the entire snapshot and patch. It rejects unknown fields, unknown checks, duplicate IDs, stale digests and apps that exceed 32 rules or 32 distinct checks. A patch appends rules. The runtime returns planned checks in first occurrence order and runs shared checks once per plan. Native agents receive the failure metadata as guidance. A trusted completion gate must independently verify receipts for the current workspace state and enforce any repair or retry contract it requires.
+The interpreter validates the entire snapshot and patch. It rejects unknown fields, unknown checks, duplicate IDs, stale digests and apps that exceed 32 rules or 32 distinct checks. A patch appends rules. The runtime returns planned checks in first occurrence order and runs shared checks once per plan. Harness² re-evaluates the current rules on each completion request. A failed check must pass on retry. Removing a failed check from the plan blocks completion. The optional MCP companion depends on its host for enforcement.
+
+## Update workflow policy
+
+A policy patch merges the supplied fields with the existing draft. Omitted fields retain their values. For example, send this object as the `patch` argument to `propose_patch` after replacing the placeholder with the digest returned by `inspect`.
+
+```json
+{
+  "schema": 1,
+  "base": "<current digest>",
+  "policy": {
+    "guidance": "Keep invoice amounts in integer minor units.",
+    "planning": "plan_first",
+    "context_messages": 16
+  }
+}
+```
+
+Guidance is advisory text of up to 1,500 characters. Planning defaults to `direct`. The `plan_first` setting spends one model response planning without tools before continuing. The recent message budget ranges from 4 to 60 and defaults to 32. The runtime keeps tool exchanges together and always includes the current task. Policy cannot enable new tools, authorize commands, change the model or publish a version. Each session accepts up to two changes. A revert still counts the original change toward this limit.
 
 ## Register checks
 
@@ -41,7 +59,7 @@ The runner executes the catalog argument vector directly in the workspace and pa
 
 Keep the catalog and its filesystem permissions under operator control. Use a sandbox with filesystem and network restrictions, resource limits and no credentials when checking untrusted code. The check program and the code it loads can access anything available to the runner account. Git may also read local repository configuration while collecting changed paths.
 
-`changed_paths` reads pending staged changes, unstaged changes and Git-visible untracked paths. It includes both sides of a pending rename, excludes ignored untracked paths, and returns sorted paths relative to the repository root. A checkout with only committed changes yields no paths. Invalid UTF-8, more than 10,000 paths, or Git status exceeding 4 MiB or 10 seconds produces an error.
+`changed_paths` reads pending staged changes, unstaged changes and Git-visible untracked paths. It includes both sides of a pending rename, excludes ignored untracked paths, and returns sorted paths relative to the repository root. Standalone file edits during the current run also count, even for ignored files. A checkout with only committed changes and no edits during this run yields no paths. Invalid UTF-8, more than 10,000 paths, or Git status exceeding 4 MiB or 10 seconds produces an error.
 
 ## Try the billing example
 

@@ -10,7 +10,9 @@ from fnmatch import fnmatchcase
 from hashlib import sha256
 from pathlib import Path
 from tempfile import TemporaryFile
+from threading import Event
 from time import monotonic
+from unicodedata import category
 
 _RULE_ID = re.compile(r"[a-z][a-z0-9]*(?:-[a-z0-9]+)*")
 _CHECK_ID = re.compile(r"[a-z][a-z0-9_-]*(?:\.[a-z][a-z0-9_-]*)*")
@@ -47,9 +49,19 @@ def digest(spec: dict) -> str:
     return sha256(canonical.encode("ascii")).hexdigest()
 
 
-def _fields(value: object, expected: set[str], label: str) -> None:
-    if not isinstance(value, dict) or value.keys() != expected:
-        raise ValueError(f"{label} must contain exactly {', '.join(sorted(expected))}")
+def _fields(
+    value: object,
+    expected: set[str],
+    label: str,
+    *,
+    optional: frozenset[str] = frozenset(),
+) -> None:
+    if (
+        not isinstance(value, dict)
+        or not expected <= value.keys() <= expected | optional
+    ):
+        extras = f" with optional {', '.join(sorted(optional))}" if optional else ""
+        raise ValueError(f"{label} must contain {', '.join(sorted(expected))}{extras}")
 
 
 def _schema(value: object) -> None:
@@ -99,6 +111,31 @@ def _validate_pattern(value: object) -> None:
         raise ValueError("invalid changed_paths glob")
 
 
+def _validate_policy(policy: object) -> None:
+    if not isinstance(policy, dict) or not policy:
+        raise ValueError("policy must be a nonempty object")
+    if not policy.keys() <= {"guidance", "context_messages", "planning"}:
+        raise ValueError("policy fields are guidance, context_messages and planning")
+    if "guidance" in policy:
+        guidance = policy["guidance"]
+        if (
+            not isinstance(guidance, str)
+            or not guidance.strip()
+            or len(guidance) > 1500
+            or any(
+                category(char) in {"Cc", "Cf", "Cs"} and char not in "\n\t"
+                for char in guidance
+            )
+        ):
+            raise ValueError("guidance must be 1 to 1500 printable characters")
+    if "context_messages" in policy:
+        messages = policy["context_messages"]
+        if type(messages) is not int or not 4 <= messages <= 60:
+            raise ValueError("context_messages must be an integer from 4 to 60")
+    if "planning" in policy and policy["planning"] not in ("direct", "plan_first"):
+        raise ValueError("planning must be 'direct' or 'plan_first'")
+
+
 def validate_spec(spec: dict, allowed_checks: set[str]) -> None:
     """Validate an entire snapshot before it can be pinned, patched or planned."""
     if (
@@ -110,8 +147,10 @@ def validate_spec(spec: dict, allowed_checks: set[str]) -> None:
         )
     for name in allowed_checks:
         _identifier(name, _CHECK_ID, "check ID")
-    _fields(spec, {"schema", "rules"}, "spec")
+    _fields(spec, {"schema", "rules"}, "spec", optional=frozenset({"policy"}))
     _schema(spec["schema"])
+    if "policy" in spec:
+        _validate_policy(spec["policy"])
     _list(spec["rules"], MAX_RULES, "rules", minimum=0)
     rule_ids = set()
     retry_by_check = {}
@@ -160,17 +199,26 @@ def validate_spec(spec: dict, allowed_checks: set[str]) -> None:
 
 
 def apply_patch(spec: dict, patch: dict, allowed_checks: set[str]) -> dict:
-    """Apply an append-only patch to its exact validated base."""
+    """Append rules and update provided policy fields on an exact validated base."""
     validate_spec(spec, allowed_checks)
-    _fields(patch, {"schema", "base", "add_rules"}, "patch")
+    _fields(
+        patch,
+        {"schema", "base"},
+        "patch",
+        optional=frozenset({"add_rules", "policy"}),
+    )
     _schema(patch["schema"])
     base = patch["base"]
     if not isinstance(base, str) or _DIGEST.fullmatch(base) is None:
         raise ValueError("base must be a lowercase SHA-256 hex digest")
     if base != digest(spec):
         raise ValueError("patch base is stale")
-    _list(patch["add_rules"], MAX_ADDITIONS, "add_rules")
-    updated = {"schema": 1, "rules": spec["rules"] + patch["add_rules"]}
+    added = patch.get("add_rules", [])
+    _list(added, MAX_ADDITIONS, "add_rules", minimum=0 if "policy" in patch else 1)
+    updated = {**spec, "rules": spec["rules"] + added}
+    if "policy" in patch:
+        _validate_policy(patch["policy"])
+        updated["policy"] = spec.get("policy", {}) | patch["policy"]
     validate_spec(updated, allowed_checks)
     return deepcopy(updated)
 
@@ -233,7 +281,7 @@ def _environment() -> dict[str, str]:
     return {"PATH": os.environ.get("PATH", os.defpath), "LC_ALL": "C"}
 
 
-def changed_paths(workspace: Path) -> list[str]:
+def changed_paths(workspace: Path, *, include: set[str] | None = None) -> list[str]:
     """Read Git's repo-relative staged, unstaged and untracked paths."""
     directory = _workspace(workspace)
     env = _environment() | {
@@ -277,6 +325,26 @@ def changed_paths(workspace: Path) -> list[str]:
         )
     except UnicodeDecodeError as exc:
         raise ValueError("Git status contains a path that is not valid UTF-8") from exc
+    if include:
+        # Git status uses repo-relative paths even when invoked in a subdirectory.
+        try:
+            prefix = (
+                subprocess.check_output(
+                    ["git", "rev-parse", "--show-prefix"],
+                    cwd=directory,
+                    env=env,
+                    stdin=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    timeout=GIT_TIMEOUT,
+                )
+                .decode("utf-8")
+                .removesuffix("\n")
+            )
+        except (OSError, subprocess.SubprocessError, UnicodeError) as exc:
+            raise ValueError(
+                "could not resolve workspace within Git repository"
+            ) from exc
+        paths = sorted(set(paths).union(prefix + path for path in include))
     _list(paths, MAX_PATHS, "changed paths", minimum=0)
     return paths
 
@@ -296,7 +364,9 @@ def validate_catalog(catalog: dict[str, list[str]]) -> None:
             raise ValueError(f"catalog executable is empty for check: {name}")
 
 
-def _run_check(command: list[str], directory: Path, timeout: float) -> int | None:
+def _run_check(
+    command: list[str], directory: Path, timeout: float, cancelled: Event | None = None
+) -> int | None:
     separate_group = os.name == "posix"
     try:
         with subprocess.Popen(
@@ -310,7 +380,18 @@ def _run_check(command: list[str], directory: Path, timeout: float) -> int | Non
             shell=False,
         ) as process:
             try:
-                return process.wait(timeout=timeout)
+                if cancelled is None:
+                    return process.wait(timeout=timeout)
+                deadline = monotonic() + timeout
+                while not cancelled.is_set():
+                    remaining = deadline - monotonic()
+                    if remaining <= 0:
+                        break
+                    try:
+                        return process.wait(timeout=min(0.1, remaining))
+                    except subprocess.TimeoutExpired:
+                        continue
+                raise subprocess.TimeoutExpired(command, timeout)
             except (subprocess.TimeoutExpired, KeyboardInterrupt):
                 if separate_group:
                     try:
@@ -326,7 +407,11 @@ def _run_check(command: list[str], directory: Path, timeout: float) -> int | Non
 
 
 def run_checks(
-    names: list[str], catalog: dict[str, list[str]], workspace: Path
+    names: list[str],
+    catalog: dict[str, list[str]],
+    workspace: Path,
+    *,
+    cancelled: Event | None = None,
 ) -> list[dict]:
     """Run approved argument vectors in order and return exit status receipts."""
     validate_catalog(catalog)
@@ -345,7 +430,9 @@ def run_checks(
     for name in names:
         timeout = min(CHECK_TIMEOUT, deadline - monotonic())
         exit_code = (
-            _run_check(catalog[name], directory, timeout) if timeout > 0 else None
+            _run_check(catalog[name], directory, timeout, cancelled)
+            if timeout > 0 and not (cancelled and cancelled.is_set())
+            else None
         )
         receipts.append({"name": name, "ok": exit_code == 0, "exit_code": exit_code})
     return receipts

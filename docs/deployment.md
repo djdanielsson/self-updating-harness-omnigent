@@ -1,6 +1,6 @@
 # Deploy a private controller
 
-Install the same pinned Harness² release in the controller and runner images. The controller needs the `[controller]` extra and the runners need the base package on PATH for `h2-mcp`. Use a durable database and a private operator channel per installation. Reuse Omnigent's existing sandbox provider and model credentials.
+Install the same pinned Harness² release in the controller and runner images. The controller needs the `[controller]` extra and the runners need the base package installed alongside Omnigent. Use a durable database and a private operator channel per installation. Configure [the Omnigent harness](omnigent.md) on each runner.
 
 ## Podman Compose
 
@@ -23,8 +23,8 @@ h2 new PROJECT --session SESSION_ID --catalog /private/checks.json \
   --token-file /private/SESSION_ID.token
 ```
 
-Use `--clean`, `--version NAME` or `--frozen` as appropriate. Deliver the capability file through the provider's protected mount or Secret path and configure the companion. Pass the four runner settings described in the companion guide. Keep the database URL and other sessions' capabilities in the controller trust domain. Remove the staging copy after successful delivery. [Companion configuration](companion.md)
+Use `--clean`, `--version NAME` or `--frozen` as appropriate. Deliver the capability file through the provider's protected mount or Secret path and set the runner variables in the harness guide. Keep the database URL and other sessions' capabilities in the controller trust domain. Remove the staging copy after successful delivery. [Harness configuration](omnigent.md)
 
 On reconnect, run `h2 resume SESSION_ID --token-file NEW_PRIVATE_PATH`. It preserves the pin and private draft and invalidates the old capability. Revoke the final capability with `h2 revoke SESSION_ID` and remove the mounted and staged copies when releasing the runner. Keep the database and its backups independent of disposable runners. [Storage and publication](storage.md)
 
-The operator provisions the binding, distributes and revokes capabilities, registers the MCP tools, verifies the workspace, and reviews versions before publishing. The deployment supplies identity and project authorization, TLS, backup and restore, and lifecycle hooks if it wants to automate those steps. Omnigent continues to own session creation and conversation history. Check enforcement in native agents depends on the agent calling the companion.
+The operator provisions the binding, distributes and revokes capabilities, verifies the workspace, and reviews versions before publishing. The deployment supplies identity and project authorization, TLS, backup and restore, and lifecycle hooks if it wants to automate those steps. Omnigent continues to own session creation and conversation history. Harness² verifies applicable checks at completion.

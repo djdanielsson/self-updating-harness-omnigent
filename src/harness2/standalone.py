@@ -1,0 +1,202 @@
+"""Direct model runs with one private session and no external agent process."""
+
+import argparse
+import json
+import os
+import sys
+from hashlib import sha256
+from pathlib import Path
+from uuid import uuid4
+
+from sqlalchemy.engine import URL, make_url
+
+from .config import load_catalog
+from .sessions import LocalSession
+from .store import Store
+
+
+def add_commands(commands) -> None:
+    commands.add_parser(
+        "demo", help="Exercise the real loop offline with scripted replies"
+    )
+    run = commands.add_parser(
+        "run", help="Run a task directly against a Chat Completions model"
+    )
+    run.add_argument("prompt", help="Task to perform")
+    run.add_argument("--workspace", type=Path, default=Path.cwd())
+    run.add_argument(
+        "--project",
+        help="App key shared across worktrees (default: workspace-specific)",
+    )
+    run.add_argument(
+        "--model", default=os.getenv("H2_MODEL"), help="Model ID (or H2_MODEL)"
+    )
+    run.add_argument(
+        "--base-url",
+        default=os.getenv("H2_BASE_URL"),
+        help="API root including /v1 (or H2_BASE_URL)",
+    )
+    run.add_argument(
+        "--write",
+        action="store_true",
+        help="Permit model-requested file edits and creation",
+    )
+    run.add_argument(
+        "--catalog", type=Path, help="Trusted JSON file of approved checks to execute"
+    )
+    run.add_argument("--max-turns", type=int, default=12)
+    run.add_argument(
+        "--json",
+        action="store_true",
+        help="Print the result and session metadata as JSON",
+    )
+    identity = run.add_mutually_exclusive_group()
+    identity.add_argument("--session", help="Name a fresh session (default: generated)")
+    identity.add_argument(
+        "--resume", help="Reuse a pin and draft with a new task, without chat history"
+    )
+    mode = run.add_mutually_exclusive_group()
+    mode.add_argument(
+        "--clean",
+        action="store_true",
+        help="Start at baseline, ignoring the app default",
+    )
+    mode.add_argument("--version", help="Start from a named saved version or digest")
+    run.add_argument(
+        "--frozen", action="store_true", help="Disable harness updates for this session"
+    )
+
+
+def default_database() -> str:
+    root = Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local/state")
+    directory = root.expanduser().resolve() / "harness2"
+    directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+    return str(URL.create("sqlite", database=str(directory / "state.sqlite3")))
+
+
+def _binding(
+    args: argparse.Namespace, store: Store, project: str, checks: list[str]
+) -> dict:
+    if args.resume is not None:
+        if args.clean or args.frozen or args.version is not None:
+            raise ValueError(
+                "--resume keeps the original starting mode and frozen setting"
+            )
+        previous = store.show(args.resume)
+        if previous["project"] != project or previous["allowed_checks"] != checks:
+            raise ValueError(
+                "resume requires the same project and authorized check IDs"
+            )
+        return store.refresh(args.resume)
+    mode = "clean" if args.clean else "saved" if args.version is not None else "project"
+    return store.new(
+        project,
+        args.session if args.session is not None else uuid4().hex,
+        checks,
+        mode,
+        args.version,
+        args.frozen,
+    )
+
+
+def describe_event(event: dict) -> str:
+    kind = event["type"]
+    if kind == "tool":
+        return f"Tool  {event['name']}"
+    if kind == "checks":
+        return "  ".join(
+            f"{'PASS' if check['ok'] else 'FAIL'}  {check['name']}"
+            for check in event["receipts"]
+        )
+    if kind == "repair":
+        return "Retry after a failed check"
+    return ""
+
+
+async def run_task(args: argparse.Namespace, store: Store) -> bool:
+    from .provider import ChatModel
+    from .runtime import run_agent
+    from .workspace import WorkspaceTools
+
+    if not args.prompt.strip() or not 1 <= args.max_turns <= 60:
+        raise ValueError("provide a task and a turn limit between 1 and 60")
+    if not args.model or not args.base_url:
+        raise ValueError(
+            "set H2_BASE_URL and H2_MODEL, or run 'h2 demo' for the offline test"
+        )
+    workspace = args.workspace.expanduser().resolve(strict=True)
+    if not workspace.is_dir():
+        raise ValueError("workspace must be a directory")
+    db = make_url(os.environ.get("H2_DATABASE_URL") or default_database())
+    if db.get_backend_name() == "sqlite" and db.database:
+        location = Path(db.database).resolve()
+        if location.is_relative_to(workspace) and not location.is_relative_to(
+            workspace / ".h2"
+        ):
+            raise ValueError(
+                "keep the SQLite database outside the workspace or inside .h2/"
+            )
+    if args.catalog and args.write and args.catalog.resolve().is_relative_to(workspace):
+        raise ValueError(
+            "place the trusted check catalog outside the writable workspace"
+        )
+    catalog = load_catalog(args.catalog) if args.catalog else {}
+    project = (
+        args.project or "workspace-" + sha256(os.fsencode(workspace)).hexdigest()[:20]
+    )
+    model = ChatModel(
+        base_url=args.base_url, model=args.model, api_key=os.getenv("H2_API_KEY")
+    )
+    grant = _binding(args, store, project, sorted(catalog))
+    session = LocalSession(store, grant)
+    if not args.json:
+        print(
+            f"Session {grant['session_id']}  |  {project}  |  {grant['version']}  |  {args.model}",
+            file=sys.stderr,
+        )
+
+    async def report(event: dict):
+        if not args.json and (message := describe_event(event)):
+            print(message, file=sys.stderr)
+
+    tools = WorkspaceTools(
+        workspace=workspace, catalog=catalog, session=session, allow_write=args.write
+    )
+    result = await run_agent(
+        model=model,
+        tools=tools,
+        prompt=args.prompt,
+        max_turns=args.max_turns,
+        on_event=report,
+    )
+    final = session.inspect()
+    if args.json:
+        print(
+            json.dumps(
+                {
+                    **result,
+                    **{
+                        k: final[k]
+                        for k in (
+                            "session_id",
+                            "project",
+                            "mode",
+                            "version",
+                            "digest",
+                            "frozen",
+                            "draft_sequence",
+                        )
+                    },
+                }
+            )
+        )
+    else:
+        print(result["text"])
+        if result["status"] != "completed":
+            print("Task blocked", file=sys.stderr)
+        if grant["digest"] != final["digest"]:
+            print(
+                f"Harness changed. Review with h2 diff {grant['session_id']}",
+                file=sys.stderr,
+            )
+    return result["status"] == "completed"

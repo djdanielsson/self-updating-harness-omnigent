@@ -1,22 +1,10 @@
 name: harness2_coding
 executor:
-  harness: codex-native
+  harness: harness2
+os_env:
+  type: caller_process
+  cwd: .
 prompt: |
-  Inspect the Harness² session before editing. Use the current draft digest
-  and authorized check names when proposing a reusable rule. Before completing
-  the task, call run_checks and report failures or checks left unverified.
-tools:
-  harness2:
-    type: mcp
-    command: /opt/harness2-runner/bin/h2-mcp
-    env:
-      H2_URL: https://harness2.example.invalid
-      H2_TOKEN_FILE: /run/harness2/session.token
-      H2_WORKSPACE: /workspace/project
-      H2_CATALOG: /etc/harness2/checks.json
-    tools:
-      - inspect
-      - propose_patch
-      - revert
-      - plan
-      - run_checks
+  Help the user with their coding task in the selected workspace.
+  Use the available Omnigent tools for workspace access.
+  Report what changed, which checks ran, and any remaining blockers.

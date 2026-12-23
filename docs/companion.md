@@ -1,6 +1,8 @@
-# Run Harness² with native agents
+# Optional MCP companion for other agents
 
-Use one controller per installation. Install `harness2-omnigent[controller]` on that controller and `harness2-omnigent` in the runner image. The controller owns the database and publication. `h2-mcp` runs in the runner and needs a session capability, the runner-facing service URL, a checkout and a trusted check catalog. Codex and OpenCode keep their existing model configuration and authentication.
+For the standalone harness use [h2 run](../README.md). For Omnigent use [the harness plugin](omnigent.md).
+
+Use one controller per installation. Install `harness2-omnigent[controller]` on that controller and `harness2-omnigent[companion]` in the runner image. The controller owns the database and publication. `h2-mcp` runs in the runner and needs a session capability, the runner-facing service URL, a checkout and a trusted check catalog. Codex and OpenCode keep their existing model configuration and authentication.
 
 ## Create a binding before the first task
 
@@ -33,7 +35,7 @@ Install `h2-mcp` in a runner-owned environment and configure its launch with the
 
 Use TLS in front of the controller for a remote runner and route only its runner API. The MCP client ignores ambient proxies and refuses redirects. Keep the database URL and trusted owner CLI environment out of agent processes, images and bundles. Keep catalogs and launch configuration outside the writable checkout. Use one isolated runner session per token path. A fixed path can be shared across distinct containers or Jobs when each sees only its own file. Recreate the MCP process with the replacement file after rotating the token.
 
-The sample Omnigent bundle declares `h2-mcp` as a stdio tool for `codex-native`. Copy its `tools.harness2` entry into an operator-owned session bundle and replace the example paths and URL. For OpenCode use `executor.harness: opencode-native`. Keep the chosen deployment's model and provider settings. The YAML passes file paths only. Confirm from your Omnigent build's tool inventory and runner logs that stdio is spawned **in the selected runner** before enabling the bundle. Some versions or configurations resolve declared MCP servers on the control side. [Sample agent YAML](../examples/omnigent/agent.yaml)
+The sample Omnigent bundle declares `h2-mcp` as a stdio tool for `codex-native`. Copy its `tools.harness2` entry into an operator-owned session bundle and replace the example paths and URL. For OpenCode use `executor.harness: opencode-native`. Keep the chosen deployment's model and provider settings. The YAML passes file paths only. Confirm from your Omnigent build's tool inventory and runner logs that stdio is spawned **in the selected runner** before enabling the bundle. Some versions or configurations resolve declared MCP servers on the control side. [Sample agent YAML](../examples/omnigent/companion.yaml)
 
 If the declared tool is resolved on the control side, configure the native process on the selected runner directly. Apply the following Codex configuration in the session-scoped launcher or native config.
 
