@@ -9,11 +9,17 @@ import ssl
 from collections.abc import AsyncIterator, Awaitable, Callable
 from datetime import UTC, datetime
 from email.utils import parsedate_to_datetime
-from ipaddress import ip_address
 
 import httpx
 
-from .provider_protocols import AnthropicProtocol, Completion, ResponsesProtocol
+from .endpoint import http_url
+from .provider_protocols import (
+    REASONING_EFFORTS,
+    AnthropicProtocol,
+    Completion,
+    ResponsesProtocol,
+    valid_model_id,
+)
 
 MAX_RESPONSE_BYTES = 512 * 1024
 _INVALID_RESPONSE = "Inference provider returned an invalid response."
@@ -31,9 +37,9 @@ _ENDPOINTS = {
     "anthropic": b"/messages",
     "ollama": b"/chat/completions",
 }
-# The reasoning vocabulary the runtime understands, in ascending depth. Each
-# adapter forwards a subset unchanged; see provider_reasoning_efforts.
-REASONING_EFFORTS = ("none", "minimal", "low", "medium", "high", "xhigh", "max")
+# The reasoning vocabulary the runtime understands, in ascending depth, is
+# shared with the model policy. Each adapter forwards a subset unchanged; see
+# provider_reasoning_efforts.
 _PROVIDER_EFFORTS = {
     # Chat Completions and Responses fold "max" onto "xhigh".
     "chat": ("none", "minimal", "low", "medium", "high", "xhigh"),
@@ -68,34 +74,9 @@ class _TransientError(ProviderError):
         self.retry_after = retry_after
 
 
-def _loopback(host: str) -> bool:
-    if host.lower() == "localhost":
-        return True
-    try:
-        return ip_address(host).is_loopback
-    except ValueError:
-        return False
-
-
 def _base_url(base_url: str) -> httpx.URL:
     """Validate an inference API root shared by requests and model listing."""
-    try:
-        url = httpx.URL(base_url)
-    except (httpx.InvalidURL, TypeError):
-        raise ValueError("Invalid inference base URL") from None
-    if (
-        url.scheme not in {"http", "https"}
-        or not url.host
-        or url.userinfo
-        or url.query
-        or url.fragment
-    ):
-        raise ValueError(
-            "Inference base URL requires HTTP(S) without credentials, query or fragment"
-        )
-    if url.scheme == "http" and not _loopback(url.host):
-        raise ValueError("Inference base URL requires HTTPS outside loopback")
-    return url
+    return http_url(base_url, "Inference base URL")
 
 
 def _api_path(url: httpx.URL, provider: str) -> bytes:
@@ -337,6 +318,8 @@ def _retry_after(response: httpx.Response) -> float:
     except ValueError:
         try:
             date = parsedate_to_datetime(value)
+            if date.tzinfo is None:
+                date = date.replace(tzinfo=UTC)
             delay = (date.astimezone(UTC) - datetime.now(UTC)).total_seconds()
         except (TypeError, ValueError, OverflowError):
             return 0
@@ -383,7 +366,7 @@ class ChatModel:
         max_output_tokens: int | None = None,
     ) -> None:
         url = _base_url(base_url)
-        if not isinstance(model, str) or not model.strip() or len(model) > 256:
+        if not valid_model_id(model):
             raise ValueError("Invalid inference model name")
         _api_key(api_key)
         if type(timeout) not in (float, int) or not 0 < timeout < math.inf:
@@ -727,11 +710,6 @@ async def list_models(
     models = set()
     for item in items:
         model = item.get("id") if isinstance(item, dict) else None
-        if (
-            isinstance(model, str)
-            and model.strip()
-            and len(model) <= 256
-            and model.isprintable()
-        ):
+        if valid_model_id(model):
             models.add(model)
     return sorted(models)

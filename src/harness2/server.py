@@ -9,7 +9,8 @@ from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from starlette.concurrency import run_in_threadpool
 
 from .config import unique_properties
-from .store import Conflict, NotFound, Store, Unauthorized
+from .schema import Unauthorized
+from .store import Conflict, NotFound, Store
 
 MAX_REQUEST_BYTES = 65_536
 

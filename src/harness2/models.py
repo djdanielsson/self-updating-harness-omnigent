@@ -13,10 +13,10 @@ import json
 import os
 from collections.abc import Iterable, Mapping
 
-from .provider import REASONING_EFFORTS, provider_reasoning_efforts
+from .provider import provider_reasoning_efforts
+from .provider_protocols import REASONING_EFFORTS, valid_model_id
 
 DEFAULT_THINKING = "default"
-MAX_MODEL_LENGTH = 256
 THINKING_HINTS = {
     "default": "Use the runner default",
     "none": "Disable reasoning",
@@ -31,16 +31,6 @@ THINKING_HINTS = {
 
 def _env(environ: Mapping[str, str] | None) -> Mapping[str, str]:
     return os.environ if environ is None else environ
-
-
-def valid_model_id(model: object) -> bool:
-    """Whether a value is a usable model ID for this runtime."""
-    return (
-        isinstance(model, str)
-        and bool(model.strip())
-        and len(model) <= MAX_MODEL_LENGTH
-        and model.isprintable()
-    )
 
 
 def configured_models(

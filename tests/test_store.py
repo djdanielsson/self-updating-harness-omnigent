@@ -10,14 +10,15 @@ from uuid import uuid4
 from sqlalchemy import select
 
 from harness2.engine import plan
-from harness2.store import (
+from harness2.schema import (
     Conflict,
     NotFound,
-    Store,
     Unauthorized,
-    _head_events,
-    _sessions,
+    head_events,
+    learning_state,
+    sessions,
 )
+from harness2.store import Store
 
 CHECK = "invoice.contract"
 PATH = "packages/money/types.py"
@@ -147,8 +148,8 @@ class StoreCases:
         draft = self.store.propose(source["token"], add_check(source["digest"]))
         with self.store._engine.connect() as connection:
             hashed = connection.scalar(
-                select(_sessions.c.token_hash).where(
-                    _sessions.c.session_id == source["session_id"]
+                select(sessions.c.token_hash).where(
+                    sessions.c.session_id == source["session_id"]
                 )
             )
         self.assertIsNotNone(hashed)
@@ -227,9 +228,9 @@ class StoreCases:
         with self.store._engine.connect() as connection:
             events = list(
                 connection.execute(
-                    select(_head_events)
-                    .where(_head_events.c.project == self.project)
-                    .order_by(_head_events.c.generation)
+                    select(head_events)
+                    .where(head_events.c.project == self.project)
+                    .order_by(head_events.c.generation)
                 ).mappings()
             )
         self.assertEqual(
@@ -250,7 +251,12 @@ class StoreCases:
             self.store.model_settings(session),
             {"model": "model-b", "reasoning_effort": None},
         )
-        for model, effort in (("", None), ("m" * 257, None), ("ok", "e" * 17)):
+        for model, effort in (
+            ("", None),
+            ("m" * 257, None),
+            ("ok", "e" * 17),
+            ("ok", "bogus"),
+        ):
             with self.subTest(model=model, effort=effort), self.assertRaises(ValueError):
                 self.store.set_model_settings(session, model, effort)
         with self.assertRaises(NotFound):
@@ -261,6 +267,15 @@ class StoreCases:
             {"model": "model-b", "reasoning_effort": None},
         )
         self.assertIsNone(self.store.model_settings(self.prefix + "-absent"))
+
+
+class LearningStateTests(unittest.TestCase):
+    def test_saved_usage_gains_scopes_added_since_it_was_written(self):
+        state = learning_state({"accepted_patches": 2, "usage": {"total": 2}})
+        current = learning_state({"accepted_patches": 2})["usage"]
+        self.assertEqual(state["usage"]["total"], 2)
+        self.assertEqual(set(state["usage"]), set(current))
+        self.assertEqual(state["usage"]["policy"], 0)
 
 
 class SQLiteStoreTests(StoreCases, unittest.TestCase):

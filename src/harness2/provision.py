@@ -11,11 +11,10 @@ from dataclasses import dataclass
 from hashlib import sha256
 from pathlib import Path, PurePosixPath
 
-import httpx
 from sqlalchemy.exc import SQLAlchemyError
 
 from .config import load_catalog
-from .session_api import is_loopback
+from .endpoint import http_url
 from .store import Conflict, Store
 
 _SESSION_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,127}")
@@ -32,23 +31,9 @@ def _credential_name(session_id: str, generation: int) -> str:
 
 
 def _endpoint(value: str, label: str, *, allow_insecure: bool = False) -> str:
-    try:
-        parsed = httpx.URL(value)
-    except httpx.InvalidURL:
-        raise ValueError(f"invalid {label} URL") from None
-    if (
-        parsed.scheme not in ("http", "https")
-        or not parsed.host
-        or parsed.userinfo
-        or parsed.query
-        or parsed.fragment
-    ):
-        raise ValueError(
-            f"{label} URL requires HTTP(S) without credentials, query or fragment"
-        )
-    if parsed.scheme == "http" and not allow_insecure and not is_loopback(parsed.host):
-        raise ValueError(f"{label} URL requires HTTPS outside loopback")
-    return str(parsed)
+    return str(
+        http_url(value, f"{label} URL", allow_insecure=allow_insecure)
+    )
 
 
 def _runner_env(args: argparse.Namespace) -> dict[str, str]:

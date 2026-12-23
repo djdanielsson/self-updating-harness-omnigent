@@ -5,7 +5,7 @@ import asyncio
 import json
 import os
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
 from time import monotonic
@@ -83,11 +83,26 @@ def _plain(text: str) -> str:
 
 @dataclass
 class Selector:
-    """One open picker for a model or a thinking level."""
+    """One open picker: saved conversations, models or thinking levels."""
 
     kind: str
     options: list[str]
     model: str = ""
+    sessions: dict[str, dict] = field(default_factory=dict)
+
+    @property
+    def placeholder(self) -> str:
+        return {
+            "session": "Find a session by title or ID",
+            "model": "Find a model",
+            "thinking": "Choose a thinking level",
+        }[self.kind]
+
+    @property
+    def hint(self) -> str:
+        if self.kind == "session":
+            return "↑ ↓ select   Enter resume   Esc back"
+        return "↑ ↓ select   Enter confirm   Esc cancel"
 
 
 class Composer(TextArea):
@@ -165,9 +180,10 @@ class HarnessApp(App):
         self.args = args
         self.store = store
         self.workspace, self.catalog, self.project = workspace_settings(args)
-        self.model_id = args.model
-        self.reasoning_effort = getattr(args, "reasoning_effort", None)
-        self.picker: dict[str, dict] | None = None
+        self.model_id = args.model or os.getenv("H2_MODEL")
+        self.reasoning_effort = getattr(args, "reasoning_effort", None) or os.getenv(
+            "H2_REASONING_EFFORT"
+        )
         self.selector: Selector | None = None
         self.prompts: list[str] = []
         self.position = 0
@@ -199,12 +215,20 @@ class HarnessApp(App):
         head = self.store.head(self.project)
         conversation = Conversation(self.store, grant)
         self.tools, self.snapshot, self.head = tools, snapshot, head
-        # A resumed conversation keeps the model and thinking level it used.
-        # A fresh one inherits the current selection.
+        # A resumed conversation keeps the model and thinking level it used
+        # unless the command line overrides them. A fresh one inherits the
+        # current selection.
         saved = self.store.model_settings(grant["session_id"])
         if saved is not None:
-            self.model_id = saved["model"]
-            self.reasoning_effort = saved["reasoning_effort"]
+            if options.model is None:
+                self.model_id = saved["model"]
+            if options.reasoning_effort is None:
+                effort = saved["reasoning_effort"]
+                if effort is not None and effort not in thinking_levels(
+                    self.model_id, self.provider
+                ):
+                    effort = None
+                self.reasoning_effort = effort
         self._sync_model()
         self.conversation = conversation
         self.prompts = [t["prompt"] for t in conversation.turns]
@@ -338,10 +362,8 @@ class HarnessApp(App):
         self._hints()
 
     def _hints(self) -> None:
-        if self.picker is not None:
-            hint = "↑ ↓ select   Enter resume   Esc back"
-        elif self.selector is not None:
-            hint = "↑ ↓ select   Enter confirm   Esc cancel"
+        if self.selector is not None:
+            hint = self.selector.hint
         elif self.approval is not None:
             hint = "allow + Enter or Enter to deny"
         elif self.job:
@@ -371,19 +393,14 @@ class HarnessApp(App):
 
     def on_text_area_changed(self, event: TextArea.Changed) -> None:
         value = event.text_area.text
-        if self.picker is not None:
-            query = value.casefold()
-            matches = [
-                sid
-                for sid, row in self.picker.items()
-                if query in sid.casefold() or query in row["title"].casefold()
-            ]
-        elif self.selector is not None:
+        if self.selector is not None:
             query = value.casefold()
             matches = [
                 option
                 for option in self.selector.options
                 if query in option.casefold()
+                or query
+                in self.selector.sessions.get(option, {}).get("title", "").casefold()
             ]
         else:
             matches = (
@@ -397,26 +414,25 @@ class HarnessApp(App):
             self.choose(0)
 
     def choose(self, step: int) -> None:
-        self.menu.display = (
-            bool(self.choices) or self.picker is not None or self.selector is not None
-        )
+        self.menu.display = bool(self.choices) or self.selector is not None
         if not self.choices:
             self.menu.update("No matching options")
             return
         self.choice = (self.choice + step) % len(self.choices)
         count = max(1, min(6, self.size.height // 3))
-        if self.picker is not None:
-            count = max(1, count // 2)
-        elif self.selector is not None:
-            count = max(1, min(10, self.size.height // 2))
+        if self.selector is not None:
+            if self.selector.kind == "session":
+                count = max(1, count // 2)
+            else:
+                count = max(1, min(10, self.size.height // 2))
         start = max(0, self.choice - count + 1)
         rows = Text()
         for index, command in enumerate(self.choices[start : start + count], start):
             if index > start:
                 rows.append("\n")
             selected = index == self.choice
-            if self.picker is not None:
-                row = self.picker[command]
+            if self.selector is not None and self.selector.kind == "session":
+                row = self.selector.sessions[command]
                 date = datetime.fromtimestamp(row["updated_at"]).strftime("%b %d %H:%M")
                 title = _plain(row["title"])
                 rows.append(
@@ -456,7 +472,7 @@ class HarnessApp(App):
         self.editor.move_cursor(self.editor.document.end)
 
     def complete(self) -> None:
-        if self.picker is not None or self.selector is not None:
+        if self.selector is not None:
             return
         self.enter_text(self.choices[self.choice] + " ")
 
@@ -479,48 +495,38 @@ class HarnessApp(App):
         self.chat.anchor()
 
     def action_sessions(self) -> None:
-        if self.job or self.picker is not None:
+        if self.job or self.selector is not None:
             return
         try:
-            self.open_picker()
+            self.open_sessions()
         except SQLAlchemyError:
             self.line("Could not load saved sessions.", "error message")
 
     def action_new(self) -> None:
-        if not self.job and self.picker is None and not self.editor.text:
+        if not self.job and self.selector is None and not self.editor.text:
             self.enter_text("/new")
             self.submit()
 
-    def open_picker(self) -> None:
+    def open_sessions(self) -> None:
         sessions = self.tools.journal.picker(self.project)
         if not sessions:
             self.line("No saved conversations for this project yet.")
             return
-        self.picker = {row["session_id"]: row for row in sessions}
-        self.picker_input = self.editor.text
-        self.original_placeholder = self.editor.placeholder
-        self.editor.placeholder = "Find a session by title or ID"
-        self.enter_text("")
-        self.choices = list(self.picker)
-        self.choice = 0
-        self.choose(0)
-        self._hints()
+        rows = {row["session_id"]: row for row in sessions}
+        self.open_selector("session", list(rows), sessions=rows)
 
-    def close_picker(self, restore: bool) -> None:
-        self.picker = None
-        self.editor.placeholder = self.original_placeholder
-        self.choices = []
-        self.choose(0)
-        self.enter_text(self.picker_input if restore else "")
-        self._hints()
-
-    def open_selector(self, kind: str, options: list[str], *, model: str = "") -> None:
-        self.selector = Selector(kind, list(options), model)
-        self.picker_input = self.editor.text
+    def open_selector(
+        self,
+        kind: str,
+        options: list[str],
+        *,
+        model: str = "",
+        sessions: dict[str, dict] | None = None,
+    ) -> None:
+        self.selector = Selector(kind, list(options), model, sessions or {})
+        self.modal_input = self.editor.text
         self.original_placeholder = self.editor.placeholder
-        self.editor.placeholder = (
-            "Find a model" if kind == "model" else "Choose a thinking level"
-        )
+        self.editor.placeholder = self.selector.placeholder
         self.enter_text("")
         self.choices = list(options)
         self.choice = 0
@@ -532,7 +538,7 @@ class HarnessApp(App):
         self.editor.placeholder = self.original_placeholder
         self.choices = []
         self.choose(0)
-        self.enter_text(self.picker_input if restore else "")
+        self.enter_text(self.modal_input if restore else "")
         self._hints()
 
     def choose_model(self, model_id: str) -> None:
@@ -586,9 +592,7 @@ class HarnessApp(App):
         return model_options(self.model_id, discovered)
 
     def action_interrupt(self) -> None:
-        if self.picker is not None:
-            self.close_picker(restore=True)
-        elif self.selector is not None:
+        if self.selector is not None:
             self.close_selector(restore=True)
         elif self.job:
             self.job.cancel()
@@ -617,14 +621,17 @@ class HarnessApp(App):
             option = self.choices[self.choice]
             kind, model = self.selector.kind, self.selector.model
             self.close_selector()
-            try:
-                if kind == "model":
-                    self.choose_model(option)
-                else:
-                    self.apply_model(model, option)
-            except ValueError as error:
-                self.line(str(error), "error message")
-            return
+            if kind == "session":
+                prompt = "/resume " + option
+            else:
+                try:
+                    if kind == "model":
+                        self.choose_model(option)
+                    else:
+                        self.apply_model(model, option)
+                except ValueError as error:
+                    self.line(str(error), "error message")
+                return
         if self.job:
             if (
                 prompt.startswith("/steer ")
@@ -643,11 +650,6 @@ class HarnessApp(App):
                 return
             self.enter_text("")
             return
-        if self.picker is not None:
-            if not self.choices:
-                return
-            prompt = "/resume " + self.choices[self.choice]
-            self.close_picker(restore=False)
         if not prompt:
             return
         if self.choices and prompt not in _COMMANDS and prompt.startswith("/"):
@@ -973,7 +975,7 @@ class HarnessApp(App):
                     + "\n\n↑ ↓ history or selection   Tab complete   Ctrl+J newline\nPgUp PgDn scroll   Ctrl+End latest   Ctrl+N new   Ctrl+R resume   Esc cancel   Ctrl+D exit"
                 )
             case "/sessions" | "/resume" if not value:
-                self.open_picker()
+                self.open_sessions()
             case "/compact" | "/compress":
                 await self.compact(value)
             case "/summary":

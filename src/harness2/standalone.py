@@ -11,7 +11,7 @@ from uuid import uuid4
 from sqlalchemy.engine import URL, make_url
 
 from .config import load_catalog
-from .provider import REASONING_EFFORTS
+from .provider_protocols import REASONING_EFFORTS
 from .store import Store
 
 
@@ -77,13 +77,10 @@ def _session_options(run):
         "--project",
         help="App key shared across worktrees (default: workspace-specific)",
     )
-    run.add_argument(
-        "--model", default=os.getenv("H2_MODEL"), help="Model ID (or H2_MODEL)"
-    )
+    run.add_argument("--model", help="Model ID (or H2_MODEL)")
     run.add_argument(
         "--reasoning-effort",
         choices=REASONING_EFFORTS,
-        default=os.getenv("H2_REASONING_EFFORT"),
         help="Thinking level for the model (or H2_REASONING_EFFORT)",
     )
     run.add_argument(
@@ -176,6 +173,36 @@ def describe_event(event: dict) -> str:
     return ""
 
 
+def model_selection(
+    args: argparse.Namespace,
+    store: Store,
+    grant: dict,
+    *,
+    environ: dict | None = None,
+) -> tuple[str | None, str | None]:
+    """Resolve the model and thinking level for a run.
+
+    Explicit command-line values win, then a resumed session's saved
+    selection, then the runner environment. A saved thinking level the
+    current model or provider no longer supports falls back to the default.
+    """
+    from .models import thinking_levels
+
+    env = os.environ if environ is None else environ
+    saved = store.model_settings(grant["session_id"]) if args.resume else None
+    model = args.model or (saved or {}).get("model") or env.get("H2_MODEL")
+    effort = args.reasoning_effort
+    if effort is None and saved is not None:
+        effort = saved["reasoning_effort"]
+        if effort is not None and effort not in thinking_levels(
+            model or "", environ=env
+        ):
+            effort = None
+    if effort is None:
+        effort = env.get("H2_REASONING_EFFORT")
+    return model, effort
+
+
 def workspace_settings(args: argparse.Namespace) -> tuple[Path, dict, str]:
     if args.shell and not args.write:
         raise ValueError(
@@ -213,22 +240,31 @@ async def run_task(args: argparse.Namespace, store: Store) -> bool:
 
     if not args.prompt.strip():
         raise ValueError("provide a task")
-    if not args.model or not args.base_url:
+    if not args.base_url:
+        raise ValueError(
+            "set H2_BASE_URL and H2_MODEL, or run 'h2 demo' for the offline test"
+        )
+    if args.resume is None and not (args.model or os.getenv("H2_MODEL")):
         raise ValueError(
             "set H2_BASE_URL and H2_MODEL, or run 'h2 demo' for the offline test"
         )
     workspace, catalog, project = workspace_settings(args)
+    grant = bind_session(args, store, project, sorted(catalog))
+    model_id, effort = model_selection(args, store, grant)
+    if not model_id:
+        raise ValueError(
+            "set H2_BASE_URL and H2_MODEL, or run 'h2 demo' for the offline test"
+        )
     model = ChatModel(
         base_url=args.base_url,
-        model=args.model,
+        model=model_id,
         api_key=os.getenv("H2_API_KEY"),
-        reasoning_effort=args.reasoning_effort,
+        reasoning_effort=effort,
     )
-    grant = bind_session(args, store, project, sorted(catalog))
     image = attach(args.image) if args.image else None
     if not args.json:
         print(
-            f"Session {grant['session_id']}  |  {project}  |  {grant['version']}  |  {args.model}",
+            f"Session {grant['session_id']}  |  {project}  |  {grant['version']}  |  {model_id}",
             file=sys.stderr,
         )
 
@@ -237,6 +273,7 @@ async def run_task(args: argparse.Namespace, store: Store) -> bool:
             print(message, file=sys.stderr)
 
     tools = CodingTools(args, store, grant, workspace, catalog)
+    tools.model_id, tools.reasoning_effort = model_id, effort
     conversation = Conversation(store, grant)
     if args.auto_compact and conversation.needs_compaction(
         grant["spec"], tools.journal, model

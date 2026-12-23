@@ -9,18 +9,17 @@ from uuid import uuid4
 
 from sqlalchemy import inspect
 
-from harness2.store import (
+from harness2.schema import (
     Conflict,
     NotFound,
-    Store,
     Unauthorized,
-    _chat_turns,
-    _chats,
-    _draft_events,
-    _imported_version_checks,
-    _learning_budgets,
-    _session_settings,
+    chat_turns,
+    chats,
+    draft_events,
+    learning_budgets,
+    session_settings,
 )
+from harness2.store import Store
 
 EMPTY_CHAT = {"turns": [], "count": 0, "summary": "", "through": 0}
 
@@ -255,12 +254,11 @@ class SQLiteTranscriptTests(TranscriptCases, unittest.TestCase):
         session_id = grant["session_id"]
         snapshot = self.store.show(session_id)
         with self.store._engine.begin() as connection:
-            _chat_turns.drop(connection)
-            _chats.drop(connection)
-            _draft_events.drop(connection)
-            _learning_budgets.drop(connection)
-            _imported_version_checks.drop(connection)
-            _session_settings.drop(connection)
+            chat_turns.drop(connection)
+            chats.drop(connection)
+            draft_events.drop(connection)
+            learning_budgets.drop(connection)
+            session_settings.drop(connection)
         self.assertCountEqual(
             inspect(self.store._engine).get_table_names(),
             ["h2_sessions", "h2_versions", "h2_heads", "h2_head_events"],
@@ -274,6 +272,23 @@ class SQLiteTranscriptTests(TranscriptCases, unittest.TestCase):
         self.assertEqual(self.store.chats(self.project), [])
         self.append(grant, "First chat on this binding", "First answer")
         self.assertEqual(self.store.chat(session_id)["count"], 1)
+
+    def test_restores_version_check_authorization_on_an_older_database(self):
+        grant = self.launch("legacy")
+        session_id = grant["session_id"]
+        digest = self.store.show(session_id)["digest"]
+        self.store.save(session_id, "saved", digest)
+        with self.store._engine.begin() as connection:
+            connection.exec_driver_sql(
+                "ALTER TABLE h2_versions DROP COLUMN allowed_checks"
+            )
+        self.store.close()
+        self.store = Store(self.url)
+        self.addCleanup(self.store.close)
+        self.assertEqual(self.store.versions(self.project)[0]["allowed_checks"], ["test"])
+        self.assertEqual(
+            self.store.promote(self.project, "saved", 0)["name"], "saved"
+        )
 
 
 @unittest.skipUnless(

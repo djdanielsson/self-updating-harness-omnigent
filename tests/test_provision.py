@@ -9,7 +9,8 @@ from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
 from harness2.provision import execute, make_parser
-from harness2.store import Store, Unauthorized
+from harness2.schema import Unauthorized
+from harness2.store import Store
 
 
 class ProvisioningTests(unittest.TestCase):

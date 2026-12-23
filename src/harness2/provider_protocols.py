@@ -7,6 +7,21 @@ from collections.abc import AsyncIterator, Awaitable, Callable
 Preview = Callable[[str], Awaitable[None]]
 Completion = tuple[dict, str | None, object]
 
+# Shared model vocabulary: the transport and the model policy both use it,
+# so it lives below both instead of in either one.
+MAX_MODEL_LENGTH = 256
+REASONING_EFFORTS = ("none", "minimal", "low", "medium", "high", "xhigh", "max")
+
+
+def valid_model_id(model: object) -> bool:
+    """Whether a value is a usable model ID for this runtime."""
+    return (
+        isinstance(model, str)
+        and bool(model.strip())
+        and len(model) <= MAX_MODEL_LENGTH
+        and model.isprintable()
+    )
+
 
 def _tool_call(call_id: str, name: str, arguments: str) -> dict:
     if not all(isinstance(value, str) for value in (call_id, name, arguments)):

@@ -368,3 +368,16 @@ class TerminalTests(unittest.IsolatedAsyncioTestCase):
         async with restarted.run_test():
             self.assertEqual(restarted.model_id, "fixture")
             self.assertEqual(restarted.reasoning_effort, "low")
+
+    async def test_restart_drops_a_saved_level_the_model_no_longer_supports(self):
+        app = self.app
+        async with app.run_test():
+            # "max" exists in the global vocabulary but the chat adapter
+            # does not forward it, so a resume must not restore it blindly.
+            self.store.set_model_settings(app.snapshot["session_id"], "fixture", "max")
+        app.args.session = None
+        app.args.resume = "first"
+        restarted = HarnessApp(app.args, self.store)
+        async with restarted.run_test():
+            self.assertEqual(restarted.model_id, "fixture")
+            self.assertIsNone(restarted.reasoning_effort)

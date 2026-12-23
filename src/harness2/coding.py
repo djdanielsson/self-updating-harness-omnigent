@@ -152,8 +152,10 @@ class CodingTools:
         self.journal = Journal(store, grant)
         self.extensions = Extensions(args.extensions, workspace, approve)
         self.failed_hooks = set()
-        self.model_id = args.model
-        self.reasoning_effort = getattr(args, "reasoning_effort", None)
+        self.model_id = args.model or os.getenv("H2_MODEL")
+        self.reasoning_effort = getattr(args, "reasoning_effort", None) or os.getenv(
+            "H2_REASONING_EFFORT"
+        )
         self.delegated = 0
 
     async def snapshot(self):

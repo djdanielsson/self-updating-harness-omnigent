@@ -93,7 +93,7 @@ _EDIT_FIELDS = {
 }
 
 # Each entry supplies an OpenAI-compatible description, properties and required fields.
-_FILE_TOOLS = {
+FILE_TOOLS = {
     "list_files": (
         "List immediate workspace files and directories. Use '.' for the root.",
         {"path": _ROOT_PATH, "limit": _LIMIT},
@@ -252,7 +252,7 @@ def _component_allowed(component: str) -> bool:
     )
 
 
-def _path_parts(path: object) -> list[str]:
+def path_parts(path: object) -> list[str]:
     if not isinstance(path, str) or len(path) > engine.MAX_PATH_LENGTH:
         raise ValueError("invalid workspace-relative path")
     parts = path.split("/")
@@ -393,7 +393,7 @@ class WorkspaceTools:
             raise ValueError(
                 "standalone file tools require POSIX directory descriptors"
             )
-        self._workspace = engine._workspace(workspace)
+        self._workspace = engine.workspace_directory(workspace)
         engine.validate_catalog(catalog)
         self._catalog = deepcopy(catalog)
         self._session = session
@@ -407,7 +407,7 @@ class WorkspaceTools:
             self._tool_specs.update(
                 {
                     name: spec
-                    for name, spec in _FILE_TOOLS.items()
+                    for name, spec in FILE_TOOLS.items()
                     if allow_write or name not in _WRITES
                 }
             )
@@ -575,11 +575,11 @@ class WorkspaceTools:
     def _matching_files(
         self, path: str, pattern: str, scan: _Scan
     ) -> Iterator[list[str]]:
-        root = [] if path == "." else _path_parts(path)
+        root = [] if path == "." else path_parts(path)
         glob = _pattern_parts(pattern)
         for parts in self._walk(root, scan):
             relative = parts[len(root) :] if len(parts) > len(root) else parts[-1:]
-            if engine._glob_matches(glob, relative):
+            if engine.glob_matches(glob, relative):
                 yield parts
 
     def _find_files(
@@ -652,7 +652,7 @@ class WorkspaceTools:
         return {"matches": matches, "truncated": scan.truncated}
 
     def _list_files(self, path: str = ".", limit: int = 100) -> dict:
-        parts = [] if path == "." else _path_parts(path)
+        parts = [] if path == "." else path_parts(path)
         _integer(limit, "limit", 1, MAX_DIRECTORY_ENTRIES)
         entries = []
         truncated = False
@@ -684,7 +684,7 @@ class WorkspaceTools:
         }
 
     def _read_file(self, path: str, start_line: int = 1, max_lines: int = 200) -> dict:
-        parts = _path_parts(path)
+        parts = path_parts(path)
         _integer(start_line, "start_line", 1, MAX_FILE_BYTES + 1)
         _integer(max_lines, "max_lines", 1, MAX_READ_LINES)
         with self._directory(parts[:-1]) as directory:
@@ -729,7 +729,7 @@ class WorkspaceTools:
         return Entry(info.st_mode & 0o777, data), _file_state(info)
 
     def _validate_change(self, change: Change) -> tuple | None:
-        parts = _path_parts(change.path)
+        parts = path_parts(change.path)
         with self._directory(parts[:-1]) as directory:
             entry, fingerprint = self._read_entry(directory, parts[-1])
             if entry != change.before:
@@ -745,7 +745,7 @@ class WorkspaceTools:
         return fingerprint
 
     def _replace_entry(self, change: Change, fingerprint: tuple | None) -> None:
-        parts = _path_parts(change.path)
+        parts = path_parts(change.path)
         name = parts[-1]
         with self._directory(parts[:-1]) as directory:
             try:
@@ -849,7 +849,7 @@ class WorkspaceTools:
         return f"Undid workspace change to {paths}."
 
     def _current_file(self, path: str, expected_digest: str) -> Entry:
-        parts = _path_parts(path)
+        parts = path_parts(path)
         _check_digest(expected_digest)
         with self._directory(parts[:-1]) as directory:
             raw, info = _read_data(directory, parts[-1])
@@ -907,7 +907,7 @@ class WorkspaceTools:
         return {"path": path, "digest": sha256(data).hexdigest()}
 
     def _move_file(self, path: str, destination: str, expected_digest: str) -> dict:
-        _path_parts(destination)
+        path_parts(destination)
         if path == destination:
             raise ValueError("move requires a distinct destination")
         original = self._current_file(path, expected_digest)
@@ -927,7 +927,7 @@ class WorkspaceTools:
 
     def _git_scope(self, path: str) -> list[str]:
         if path != ".":
-            _path_parts(path)
+            path_parts(path)
         scope = ["." if path == "." else f":(literal){path}"]
         protected = _BLOCKED_NAMES | _IGNORED_DIRECTORIES | {".env.*", ".h2-*"}
         for name in sorted(protected):
@@ -940,7 +940,7 @@ class WorkspaceTools:
     def _git_path(self, raw: bytes) -> str | None:
         try:
             path = raw.decode("utf-8")
-            parts = _path_parts(path)
+            parts = path_parts(path)
         except (UnicodeError, ValueError):
             return None
         if any(part.casefold() in _IGNORED_DIRECTORIES for part in parts):
@@ -1017,7 +1017,7 @@ class WorkspaceTools:
                 if staged:
                     after = self._git_blob(git, new_mode, new_id)
                 else:
-                    parts = _path_parts(relative)
+                    parts = path_parts(relative)
                     try:
                         with self._directory(parts[:-1]) as directory:
                             after, _ = self._read_entry(directory, parts[-1])
@@ -1061,7 +1061,7 @@ class WorkspaceTools:
                 break
             reference = next(group for group in match.groups() if group is not None)
             try:
-                parts = _path_parts(reference.removeprefix("./").rstrip(".,:;!?"))
+                parts = path_parts(reference.removeprefix("./").rstrip(".,:;!?"))
             except ValueError:
                 continue
             try:

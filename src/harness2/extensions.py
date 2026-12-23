@@ -241,9 +241,9 @@ class Extensions:
 
 async def diagnostics(argv, workspace, path):
     """Single-file LSP 3.17 pull diagnostics with bounded JSON-RPC messages."""
-    from .workspace import _path_parts
+    from .workspace import path_parts
 
-    file = workspace.joinpath(*_path_parts(path))
+    file = workspace.joinpath(*path_parts(path))
     if (
         file.resolve() != file
         or not file.is_file()

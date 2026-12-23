@@ -13,8 +13,9 @@ from fastapi.testclient import TestClient
 
 from harness2.cli import make_parser, run_command
 from harness2.companion import SessionAPI, create_mcp
+from harness2.schema import Unauthorized
 from harness2.server import MAX_REQUEST_BYTES, create_app
-from harness2.store import Store, Unauthorized
+from harness2.store import Store
 
 
 def rule_patch(base: str) -> dict:

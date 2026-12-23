@@ -1,9 +1,10 @@
 """Session-scoped HTTP client shared by the harness and optional MCP companion."""
 
-from ipaddress import ip_address
 from typing import Any
 
 import httpx
+
+from .endpoint import http_url
 
 
 class SessionAPI:
@@ -12,23 +13,7 @@ class SessionAPI:
     def __init__(
         self, url: str, token: str, *, allow_insecure_http: bool = False
     ) -> None:
-        parsed = httpx.URL(url)
-        if (
-            parsed.scheme not in {"http", "https"}
-            or not parsed.host
-            or parsed.userinfo
-            or parsed.query
-            or parsed.fragment
-        ):
-            raise ValueError(
-                "H2_URL must be an HTTP(S) server URL without credentials, query or fragment"
-            )
-        if (
-            parsed.scheme == "http"
-            and not allow_insecure_http
-            and not is_loopback(parsed.host)
-        ):
-            raise ValueError("H2_URL requires HTTPS for non-loopback hosts")
+        parsed = http_url(url, "H2_URL", allow_insecure=allow_insecure_http)
         if (
             not token
             or len(token) > 512
@@ -80,10 +65,3 @@ class SessionAPI:
 
     def close(self) -> None:
         self.client.close()
-
-
-def is_loopback(host: str) -> bool:
-    try:
-        return ip_address(host).is_loopback
-    except ValueError:
-        return host == "localhost"

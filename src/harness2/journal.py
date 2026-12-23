@@ -17,7 +17,9 @@ from sqlalchemy import (
     update,
 )
 
-from .store import Conflict, Store, _chats, _lock_chat, _sessions
+from .chat import append_locked
+from .schema import Conflict, chats, lock_chat, sessions
+from .store import Store
 
 _runs = Table(
     "h2_runs",
@@ -41,33 +43,33 @@ class Journal:
         self.store = store
         self.sid = grant["session_id"]
         self.generation = grant["runner_generation"]
-        _runs.create(store._engine, checkfirst=True)
+        _runs.create(store.engine, checkfirst=True)
         self.row = _runs.c.session_id == self.sid
         self.data = self.last() or {}
 
     def picker(self, project):
-        sessions = self.store.chats(project)
+        conversations = self.store.chats(project)
         # First-turn cancellations have no completed chat row yet.
         query = (
             select(
-                _runs.c.session_id, _sessions.c.version, _runs.c.data, _runs.c.started
+                _runs.c.session_id, sessions.c.version, _runs.c.data, _runs.c.started
             )
             .select_from(
                 _runs.join(
-                    _sessions, _runs.c.session_id == _sessions.c.session_id
-                ).outerjoin(_chats, _runs.c.session_id == _chats.c.session_id)
+                    sessions, _runs.c.session_id == sessions.c.session_id
+                ).outerjoin(chats, _runs.c.session_id == chats.c.session_id)
             )
-            .where(_sessions.c.project == project, _chats.c.session_id.is_(None))
+            .where(sessions.c.project == project, chats.c.session_id.is_(None))
             .order_by(_runs.c.started.desc())
             .limit(50)
         )
         seen = set()
-        with self.store._engine.connect() as db:
+        with self.store.engine.connect() as db:
             for sid, version, data, started in db.execute(query):
                 if sid in seen:
                     continue
                 seen.add(sid)
-                sessions.append(
+                conversations.append(
                     {
                         "session_id": sid,
                         "version": version,
@@ -77,10 +79,10 @@ class Journal:
                         + " ".join(data["prompt"].split())[:80],
                     }
                 )
-        return sorted(sessions, key=lambda s: s["updated_at"], reverse=True)
+        return sorted(conversations, key=lambda s: s["updated_at"], reverse=True)
 
     def last(self):
-        with self.store._engine.connect() as db:
+        with self.store.engine.connect() as db:
             return db.scalar(
                 select(_runs.c.data)
                 .where(self.row)
@@ -116,8 +118,8 @@ class Journal:
     def _save(self, stmt=None):
         if stmt is None:
             stmt = update(_runs).where(self.row, _runs.c.id == self.id)
-        with self.store._write() as db:
-            _lock_chat(db, self.sid, self.generation)
+        with self.store.write() as db:
+            lock_chat(db, self.sid, self.generation)
             db.execute(stmt.values(data=self.data))
 
     def before(self, call):
@@ -158,11 +160,11 @@ class Journal:
 
     def finish(self, result):
         data = {**self.data, "status": result["status"]}
-        with self.store._write() as db:
-            _lock_chat(db, self.sid, self.generation)
+        with self.store.write() as db:
+            lock_chat(db, self.sid, self.generation)
             stmt = update(_runs).where(self.row, _runs.c.id == self.id)
             if result["status"] == "completed":
-                seq = self.store._append_locked(
+                seq = append_locked(
                     db, self.sid, data["prompt"], result["text"]
                 )
                 stmt = stmt.where(_runs.c.seq == seq)
@@ -192,7 +194,7 @@ class Journal:
         return messages
 
     def context(self, turns, through):
-        with self.store._engine.connect() as db:
+        with self.store.engine.connect() as db:
             rows = db.execute(
                 select(_runs.c.seq, _runs.c.data)
                 .where(self.row, _runs.c.seq > through)
@@ -212,7 +214,7 @@ class Journal:
         return messages[-60:]
 
     def clear(self):
-        with self.store._write() as db:
-            _lock_chat(db, self.sid, self.generation)
+        with self.store.write() as db:
+            lock_chat(db, self.sid, self.generation)
             db.execute(delete(_runs).where(self.row))
         self.data = {}

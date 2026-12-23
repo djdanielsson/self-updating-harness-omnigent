@@ -6,7 +6,7 @@ import re
 
 from .config import unique_properties
 from .provider import ProviderError
-from .workspace import _FILE_TOOLS, _path_parts
+from .workspace import FILE_TOOLS, path_parts
 
 MAX_CONTEXT_BYTES = 256 * 1024
 MAX_CONTEXT_MESSAGES = 60
@@ -290,12 +290,12 @@ def _tool_output(result: dict) -> str:
 
 
 def _tool_path(name: str, arguments: dict) -> dict:
-    if name not in _FILE_TOOLS:
+    if name not in FILE_TOOLS:
         return {}
     path = arguments.get("path", "." if name == "list_files" else None)
     if name != "list_files" or path != ".":
         try:
-            _path_parts(path)
+            path_parts(path)
         except ValueError:
             return {}
     return {"path": path}
@@ -321,7 +321,7 @@ def _tool_activity(result: object, activity: dict, allowed: list[str]) -> dict:
         event.update(
             ok=result.get("status") == "completed", summary="Read-only subagent"
         )
-    if name == "run_workflow" or (name in _FILE_TOOLS and result.get("hooks")):
+    if name == "run_workflow" or (name in FILE_TOOLS and result.get("hooks")):
         results = (
             result.get("receipts", []) if name == "run_workflow" else result["hooks"]
         )

@@ -1,10 +1,14 @@
 import json
+import os
+import time
 import unittest
+from datetime import UTC, datetime, timedelta
+from email.utils import format_datetime
 from unittest.mock import AsyncMock, call, patch
 
 import httpx
 
-from harness2.provider import ChatModel, ProviderError, list_models
+from harness2.provider import ChatModel, ProviderError, _retry_after, list_models
 
 TOOLS = [
     {
@@ -341,6 +345,17 @@ class ProvidersTest(unittest.IsolatedAsyncioTestCase):
             await model([], [])
         self.assertEqual(sleep.await_args_list, [call(0.5), call(3)])
         self.assertEqual(len(self.requests), 3)
+
+    @unittest.skipUnless(hasattr(time, "tzset"), "needs a POSIX timezone")
+    def test_retry_after_http_date_without_zone_is_utc(self):
+        moment = datetime.now(UTC) + timedelta(seconds=60)
+        header = format_datetime(moment).replace("+0000", "-0000")
+        response = httpx.Response(429, headers={"Retry-After": header})
+        with patch.dict(os.environ, {"TZ": "America/Los_Angeles"}):
+            time.tzset()
+            delay = _retry_after(response)
+        time.tzset()
+        self.assertAlmostEqual(delay, 60, delta=5)
 
     async def test_redirect_does_not_forward_credentials(self):
         self.responses.append(

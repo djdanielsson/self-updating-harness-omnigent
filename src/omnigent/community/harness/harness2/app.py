@@ -370,6 +370,193 @@ class OmnigentTools:
         return result
 
 
+class _Injections:
+    """Forward Omnigent steered input into a running Harness² turn."""
+
+    def __init__(self, ctx: TurnContext) -> None:
+        self.ctx = ctx
+        self.queue: asyncio.Queue[tuple[str | None, str]] = asyncio.Queue(maxsize=8)
+        self.awaiting_ack: list[tuple[str, str]] = []
+
+    async def watch(self) -> None:
+        seen = set()
+        while injection := await self.ctx.next_injection():
+            injection_id = injection.injection_id
+            if injection_id and injection_id in seen:
+                continue
+            try:
+                _, text, attachments = _messages(injection.input)
+            except ValueError:
+                return
+            if (
+                attachments
+                or not text.strip()
+                or len(json.dumps(text)) > MAX_TOOL_ARGUMENT_BYTES
+            ):
+                # The runner keeps this input buffered for an ordinary next turn.
+                return
+            await self.queue.put((injection_id, text))
+            if injection_id:
+                seen.add(injection_id)
+
+    def steer(self) -> str | None:
+        if self.ctx.cancelled.is_set():
+            raise asyncio.CancelledError
+        try:
+            injection_id, text = self.queue.get_nowait()
+        except asyncio.QueueEmpty:
+            return None
+        if injection_id:
+            self.awaiting_ack.append((injection_id, text))
+        return text
+
+    def acknowledge(self, messages: list[dict]) -> None:
+        """Report which steered inputs the model has now seen."""
+        for injection_id, text in self.awaiting_ack:
+            if any(
+                message["role"] == "user" and message["content"] == text
+                for message in messages
+            ):
+                self.ctx.emit(
+                    InjectionConsumedEvent(
+                        type="injection.consumed", injection_id=injection_id
+                    )
+                )
+        self.awaiting_ack.clear()
+
+
+class _ModelRunner:
+    """One turn's model call: policy gates, stream capture and usage totals."""
+
+    def __init__(
+        self,
+        ctx: TurnContext,
+        request: CreateResponseRequest,
+        selected: str,
+        chunks: list[str],
+        injections: _Injections,
+        *,
+        base_url: str,
+    ) -> None:
+        self.ctx = ctx
+        self.request = request
+        self.selected = selected
+        self.chunks = chunks
+        self.injections = injections
+        self.last_usage: dict | None = None
+        self.chunk_bytes = 0
+        self.cost_complete = True
+        self.provider = ChatModel(
+            base_url=base_url,
+            model=selected,
+            api_key=_runner_api_key(),
+            reasoning_effort=(request.reasoning or {}).get("effort"),
+            on_delta=self.capture,
+        )
+        self.context_window = getattr(self.provider, "context_window", None)
+
+    def capture(self, text: str) -> None:
+        self.chunk_bytes += len(text.encode("utf-8"))
+        if self.chunk_bytes <= MAX_ASSISTANT_BYTES:
+            self.chunks.append(text)
+
+    async def __call__(self, messages: list[dict], schemas: list[dict]) -> dict:
+        provider = self.provider
+        self.chunks.clear()
+        self.chunk_bytes = 0
+        latest = next(
+            message["content"]
+            for message in reversed(messages)
+            if message["role"] == "user"
+        )
+        text, _ = _content(latest)
+        payload = {
+            "model": self.selected,
+            "messages_count": len(messages),
+            "tools_count": len(schemas),
+            "system_prompt_preview": (self.request.instructions or "")[:200],
+            "last_user_message": text[:500],
+        }
+        verdict, allowed = await _authorize(
+            self.ctx,
+            "PHASE_LLM_REQUEST",
+            payload,
+            subject=f"an inference request to {self.selected}",
+        )
+        if not allowed:
+            raise ProviderError("Omnigent policy denied the inference request.")
+        if verdict.data and any(
+            payload.get(key) != value for key, value in verdict.data.items()
+        ):
+            raise ProviderError(
+                "Omnigent policy returned an unsupported inference request transformation."
+            )
+        self.injections.acknowledge(messages)
+        response = await provider(messages, schemas)
+        usage = self.last_usage = getattr(provider, "last_usage", None)
+        if not isinstance(usage, dict) or "cost_usd" not in usage:
+            self.cost_complete = False
+            if self.ctx.provider_usage:
+                self.ctx.provider_usage.pop("cost_usd", None)
+        if isinstance(usage, dict) and usage:
+            total = self.ctx.provider_usage or {"model": self.selected}
+            cached = {
+                key: usage[key]
+                for key in (
+                    "cache_creation_input_tokens",
+                    "cache_read_input_tokens",
+                )
+                if key in usage
+            }
+            for key, source in (
+                ("output_tokens", "completion_tokens"),
+                ("total_tokens", "total_tokens"),
+                *((key, key) for key in cached),
+            ):
+                if source in usage:
+                    total[key] = total.get(key, 0) + usage[source]
+            if "prompt_tokens" in usage:
+                uncached = usage["prompt_tokens"] - sum(cached.values())
+                total["input_tokens"] = total.get("input_tokens", 0) + uncached
+            if "total_tokens" in usage:
+                total["context_tokens"] = usage["total_tokens"]
+            if self.cost_complete:
+                total["cost_usd"] = total.get("cost_usd", 0) + usage["cost_usd"]
+            self.ctx.provider_usage = total
+        original_text = response.get("content")
+        body = original_text if isinstance(original_text, str) else ""
+        payload = {
+            "model": self.selected,
+            "text_preview": body[:500],
+            "text": body[:MAX_ASSISTANT_BYTES],
+            "tool_calls_count": len(response.get("tool_calls") or []),
+        }
+        verdict, allowed = await _authorize(
+            self.ctx,
+            "PHASE_LLM_RESPONSE",
+            payload,
+            subject=f"the inference response from {self.selected}",
+        )
+        if not allowed:
+            raise ProviderError("Omnigent policy denied the inference response.")
+        if verdict.data:
+            if any(
+                key != "text" and payload.get(key) != value
+                for key, value in verdict.data.items()
+            ):
+                raise ProviderError(
+                    "Omnigent policy returned an unsupported inference response transformation."
+                )
+            revised = verdict.data.get("text", body)
+            if not isinstance(revised, str):
+                raise ProviderError(
+                    "Omnigent policy returned an invalid inference response."
+                )
+            if revised != body:
+                self.chunks.clear()
+                response = {**response, "content": revised}
+        return response
+
 class Harness2App(HarnessApp):
     """One Omnigent worker retains only its own ephemeral baseline draft."""
 
@@ -404,9 +591,8 @@ class Harness2App(HarnessApp):
             allow_insecure_http=os.environ.get("H2_ALLOW_INSECURE_HTTP") == "1",
         )
 
-    async def _drive(
-        self, request: CreateResponseRequest, ctx: TurnContext
-    ) -> tuple[dict, list[str]]:
+    def _bind(self, ctx: TurnContext) -> str:
+        """Check that this worker serves the given Omnigent session."""
         session_id = ctx.session_id
         if not session_id or not _SESSION_ID.fullmatch(session_id):
             raise ValueError("Harness² requires a validated Omnigent session ID.")
@@ -415,7 +601,11 @@ class Harness2App(HarnessApp):
                 "Harness² worker is bound to a different Omnigent session."
             )
         self._session_id = session_id
+        return session_id
 
+    @staticmethod
+    def _model_choice(request: CreateResponseRequest) -> tuple[str, str]:
+        """Resolve the inference endpoint and the allowlisted model to use."""
         base_url = os.environ.get("H2_BASE_URL")
         default_model = os.environ.get("H2_MODEL")
         if not base_url or not default_model:
@@ -433,21 +623,17 @@ class Harness2App(HarnessApp):
             raise ValueError(
                 "The selected model is outside the runner's Harness² model allowlist."
             )
+        return base_url, selected
+
+    async def _drive(
+        self, request: CreateResponseRequest, ctx: TurnContext
+    ) -> tuple[dict, list[str]]:
+        session_id = self._bind(ctx)
+        base_url, selected = self._model_choice(request)
         chunks: list[str] = []
-        chunk_bytes = 0
-
-        async def capture(text: str) -> None:
-            nonlocal chunk_bytes
-            chunk_bytes += len(text.encode("utf-8"))
-            if chunk_bytes <= MAX_ASSISTANT_BYTES:
-                chunks.append(text)
-
-        provider = ChatModel(
-            base_url=base_url,
-            model=selected,
-            api_key=_runner_api_key(),
-            reasoning_effort=(request.reasoning or {}).get("effort"),
-            on_delta=capture,
+        injections = _Injections(ctx)
+        model = _ModelRunner(
+            ctx, request, selected, chunks, injections, base_url=base_url
         )
 
         workspace = Path(
@@ -485,181 +671,8 @@ class Harness2App(HarnessApp):
                 ctx, request.model or "harness2", work, request.tools or []
             )
             history, prompt, images = _messages(request.input)
-            injections: asyncio.Queue[tuple[str | None, str]] = asyncio.Queue(maxsize=8)
-            awaiting_ack: list[tuple[str, str]] = []
-            cost_complete = True
 
-            async def watch_injections() -> None:
-                seen = set()
-                while injection := await ctx.next_injection():
-                    injection_id = injection.injection_id
-                    if injection_id and injection_id in seen:
-                        continue
-                    try:
-                        _, text, attachments = _messages(injection.input)
-                    except ValueError:
-                        return
-                    if (
-                        attachments
-                        or not text.strip()
-                        or len(json.dumps(text)) > MAX_TOOL_ARGUMENT_BYTES
-                    ):
-                        # The runner keeps this input buffered for an ordinary next turn.
-                        return
-                    await injections.put((injection_id, text))
-                    if injection_id:
-                        seen.add(injection_id)
-
-            def steer() -> str | None:
-                if ctx.cancelled.is_set():
-                    raise asyncio.CancelledError
-                try:
-                    injection_id, text = injections.get_nowait()
-                except asyncio.QueueEmpty:
-                    return None
-                if injection_id:
-                    awaiting_ack.append((injection_id, text))
-                return text
-
-            async def model(messages: list[dict], schemas: list[dict]) -> dict:
-                nonlocal chunk_bytes, cost_complete
-                chunks.clear()
-                chunk_bytes = 0
-                latest = next(
-                    message["content"]
-                    for message in reversed(messages)
-                    if message["role"] == "user"
-                )
-                text, _ = _content(latest)
-                payload = {
-                    "model": selected,
-                    "messages_count": len(messages),
-                    "tools_count": len(schemas),
-                    "system_prompt_preview": (request.instructions or "")[:200],
-                    "last_user_message": text[:500],
-                }
-                verdict, allowed = await _authorize(
-                    ctx,
-                    "PHASE_LLM_REQUEST",
-                    payload,
-                    subject=f"an inference request to {selected}",
-                )
-                if not allowed:
-                    raise ProviderError("Omnigent policy denied the inference request.")
-                if verdict.data and any(
-                    payload.get(key) != value for key, value in verdict.data.items()
-                ):
-                    raise ProviderError(
-                        "Omnigent policy returned an unsupported inference request transformation."
-                    )
-                for injection_id, text in awaiting_ack:
-                    if any(
-                        message["role"] == "user" and message["content"] == text
-                        for message in messages
-                    ):
-                        ctx.emit(
-                            InjectionConsumedEvent(
-                                type="injection.consumed", injection_id=injection_id
-                            )
-                        )
-                awaiting_ack.clear()
-                response = await provider(messages, schemas)
-                usage = model.last_usage = getattr(provider, "last_usage", None)
-                if not isinstance(usage, dict) or "cost_usd" not in usage:
-                    cost_complete = False
-                    if ctx.provider_usage:
-                        ctx.provider_usage.pop("cost_usd", None)
-                if isinstance(usage, dict) and usage:
-                    total = ctx.provider_usage or {"model": selected}
-                    cached = {
-                        key: usage[key]
-                        for key in (
-                            "cache_creation_input_tokens",
-                            "cache_read_input_tokens",
-                        )
-                        if key in usage
-                    }
-                    for key, source in (
-                        ("output_tokens", "completion_tokens"),
-                        ("total_tokens", "total_tokens"),
-                        *((key, key) for key in cached),
-                    ):
-                        if source in usage:
-                            total[key] = total.get(key, 0) + usage[source]
-                    if "prompt_tokens" in usage:
-                        uncached = usage["prompt_tokens"] - sum(cached.values())
-                        total["input_tokens"] = total.get("input_tokens", 0) + uncached
-                    if "total_tokens" in usage:
-                        total["context_tokens"] = usage["total_tokens"]
-                    if cost_complete:
-                        total["cost_usd"] = total.get("cost_usd", 0) + usage["cost_usd"]
-                    ctx.provider_usage = total
-                original_text = response.get("content")
-                body = original_text if isinstance(original_text, str) else ""
-                payload = {
-                    "model": selected,
-                    "text_preview": body[:500],
-                    "text": body[:MAX_ASSISTANT_BYTES],
-                    "tool_calls_count": len(response.get("tool_calls") or []),
-                }
-                verdict, allowed = await _authorize(
-                    ctx,
-                    "PHASE_LLM_RESPONSE",
-                    payload,
-                    subject=f"the inference response from {selected}",
-                )
-                if not allowed:
-                    raise ProviderError(
-                        "Omnigent policy denied the inference response."
-                    )
-                if verdict.data:
-                    if any(
-                        key != "text" and payload.get(key) != value
-                        for key, value in verdict.data.items()
-                    ):
-                        raise ProviderError(
-                            "Omnigent policy returned an unsupported inference response transformation."
-                        )
-                    revised = verdict.data.get("text", body)
-                    if not isinstance(revised, str):
-                        raise ProviderError(
-                            "Omnigent policy returned an invalid inference response."
-                        )
-                    if revised != body:
-                        chunks.clear()
-                        response = {**response, "content": revised}
-                return response
-
-            model.context_window = getattr(provider, "context_window", None)
-            model.last_usage = None
-
-            async def progress(event: dict) -> None:
-                if event["type"] == "checks" and event.get("receipts"):
-                    call_id = _new_id("call")
-                    _emit_item(
-                        ctx,
-                        {
-                            "id": _new_id("fc"),
-                            "type": "function_call",
-                            "call_id": call_id,
-                            "name": "harness2_verify",
-                            "arguments": "{}",
-                            "agent": request.model or "harness2",
-                            "status": "completed",
-                        },
-                    )
-                    _emit_item(
-                        ctx,
-                        {
-                            "id": _new_id("fco"),
-                            "type": "function_call_output",
-                            "call_id": call_id,
-                            "output": json.dumps(event["receipts"]),
-                            "status": "completed",
-                        },
-                    )
-
-            watcher = asyncio.create_task(watch_injections())
+            watcher = asyncio.create_task(injections.watch())
             try:
                 result = await run_agent(
                     model=model,
@@ -667,8 +680,8 @@ class Harness2App(HarnessApp):
                     prompt=prompt,
                     instructions=request.instructions or "",
                     history=history,
-                    on_event=progress,
-                    steering=steer,
+                    on_event=lambda event: self._progress(ctx, request, event),
+                    steering=injections.steer,
                     images=images,
                 )
             finally:
@@ -681,6 +694,36 @@ class Harness2App(HarnessApp):
             if isinstance(session, SessionAPI):
                 session.close()
 
+    @staticmethod
+    def _progress(
+        ctx: TurnContext, request: CreateResponseRequest, event: dict
+    ) -> None:
+        """Surface completion-check receipts as tool activity items."""
+        if event["type"] != "checks" or not event.get("receipts"):
+            return
+        call_id = _new_id("call")
+        _emit_item(
+            ctx,
+            {
+                "id": _new_id("fc"),
+                "type": "function_call",
+                "call_id": call_id,
+                "name": "harness2_verify",
+                "arguments": "{}",
+                "agent": request.model or "harness2",
+                "status": "completed",
+            },
+        )
+        _emit_item(
+            ctx,
+            {
+                "id": _new_id("fco"),
+                "type": "function_call_output",
+                "call_id": call_id,
+                "output": json.dumps(event["receipts"]),
+                "status": "completed",
+            },
+        )
     async def run_turn(self, request: CreateResponseRequest, ctx: TurnContext) -> None:
         if ctx.cancelled.is_set():
             return
