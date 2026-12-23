@@ -9,7 +9,17 @@ from uuid import uuid4
 
 from sqlalchemy import inspect
 
-from harness2.store import Conflict, NotFound, Store, Unauthorized, _chat_turns, _chats
+from harness2.store import (
+    Conflict,
+    NotFound,
+    Store,
+    Unauthorized,
+    _chat_turns,
+    _chats,
+    _draft_events,
+    _imported_version_checks,
+    _learning_budgets,
+)
 
 EMPTY_CHAT = {"turns": [], "count": 0, "summary": "", "through": 0}
 
@@ -246,6 +256,9 @@ class SQLiteTranscriptTests(TranscriptCases, unittest.TestCase):
         with self.store._engine.begin() as connection:
             _chat_turns.drop(connection)
             _chats.drop(connection)
+            _draft_events.drop(connection)
+            _learning_budgets.drop(connection)
+            _imported_version_checks.drop(connection)
         self.assertCountEqual(
             inspect(self.store._engine).get_table_names(),
             ["h2_sessions", "h2_versions", "h2_heads", "h2_head_events"],

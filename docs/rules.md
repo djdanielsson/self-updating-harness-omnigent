@@ -4,7 +4,7 @@ A schema 1 snapshot is a JSON object with required `schema` and `rules` and an o
 
 ## Propose a rule
 
-A patch must supply `schema`, `base` and at least one of `add_rules` or `policy`. `schema` is the integer `1`, `base` is the lowercase SHA-256 hex digest of the current snapshot, and `add_rules` contains one to eight new rules. The billing patch uses the baseline digest and calls two checks already registered by the operator. [Billing patch](../examples/billing/patch.json)
+A patch must supply `schema`, `base` and at least one of `add_rules`, `policy`, `add_skills`, `add_workflows` or `add_hooks`. `schema` is the integer `1`, `base` is the lowercase SHA-256 hex digest of the current snapshot, and `add_rules` contains one to eight new rules. The billing patch uses the baseline digest and calls two checks already registered by the operator. [Billing patch](../examples/billing/patch.json)
 
 ```json
 {
@@ -49,13 +49,13 @@ A policy patch merges the supplied fields with the existing draft. Omitted field
 }
 ```
 
-Guidance is advisory text of up to 1,500 characters. Planning defaults to `direct`. The `plan_first` setting spends one model response planning without tools before continuing. The recent message budget ranges from 4 to 60 and defaults to 32. The runtime keeps tool exchanges together and always includes the current task. Policy cannot enable new tools, authorize commands, change the model or publish a version. Each session accepts up to two changes. A revert still counts the original change toward this limit.
+Guidance is advisory text of up to 1,500 characters. Planning defaults to `direct`. The `plan_first` setting spends one model response planning without tools before continuing. The recent message budget ranges from 4 to 60 and defaults to 32. The runtime keeps tool exchanges together and always includes the current task. Policy cannot enable new tools, authorize commands, change the model or publish a version. The default [learning budget](learning.md) allows two changes. A revert still counts the original change toward this limit.
 
 ## Register checks
 
 The operator catalog maps check IDs to argument arrays. Check IDs are limited to 64 characters and consist of dot-separated segments that start with a lowercase ASCII letter and contain lowercase letters, digits, underscores and hyphens. A catalog supports up to 128 checks, each configured with one to 32 string arguments of at most 4,096 characters. The first argument names the executable. [Billing catalog](../examples/billing/checks.json)
 
-The runner executes the catalog argument vector directly in the workspace and passes only `PATH` and `LC_ALL=C` in the environment. It discards stdin, stdout and stderr. It waits up to 30 seconds per check and 120 seconds per plan. On POSIX a timed-out check's process group receives `SIGKILL`. A receipt contains `name`, `ok` and `exit_code`. A launch error, timeout or exhausted plan budget yields `ok: false` with `exit_code: null`.
+The runner executes the catalog argument vector directly in the workspace and passes only `PATH` and `LC_ALL=C` in the environment. Standard input is disabled. Standalone coding sessions capture a bounded tail of combined output for troubleshooting and send failed check diagnostics to the model during repair. Keep credentials out of test logs. Controller-only checks discard output. It waits up to 30 seconds per check and 120 seconds per plan. On POSIX a timed-out check's process group receives `SIGKILL`. A receipt contains `name`, `ok` and `exit_code`. A launch error, timeout or exhausted plan budget yields `ok: false` with `exit_code: null`.
 
 Keep the catalog and its filesystem permissions under operator control. Use a sandbox with filesystem and network restrictions, resource limits and no credentials when checking untrusted code. The check program and the code it loads can access anything available to the runner account. Git may also read local repository configuration while collecting changed paths.
 

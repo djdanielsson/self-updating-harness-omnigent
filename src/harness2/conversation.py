@@ -46,15 +46,21 @@ class Conversation:
         self.store.clear_chat(self.session_id, self.generation)
         self.reload()
 
-    def needs_compaction(self, spec: dict) -> bool:
+    def needs_compaction(self, spec: dict, journal=None, model=None) -> bool:
         """Leave room for the upcoming prompt and tools under the runtime limits."""
         remaining = self.count - self.through
         if remaining < 2:
             return False
         limit = spec.get("policy", {}).get("context_messages", 32)
+        window = getattr(model, "context_window", None)
+        size = MAX_CONTEXT_BYTES
+        if type(window) is int and window > 0:
+            size = min(size, window * 3)
+        history = journal.context(self.turns, self.through) if journal else self.history
         return (
             remaining * 2 >= limit
-            or len(json.dumps(self.history)) >= MAX_CONTEXT_BYTES // 2
+            or len(history) >= limit
+            or len(json.dumps(history)) >= size // 2
         )
 
     async def compact(self, model, focus: str = "") -> None:

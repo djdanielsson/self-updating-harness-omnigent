@@ -1,6 +1,7 @@
 """Serve Harness² turns through Omnigent's runner protocol."""
 
 import asyncio
+import base64
 import json
 import os
 import re
@@ -15,13 +16,20 @@ from omnigent.runtime.harnesses._scaffold import HarnessApp, TurnContext
 from omnigent.server.schemas import (
     CreateResponseRequest,
     ElicitationRequestParams,
+    InjectionConsumedEvent,
     OutputItemDoneEvent,
     OutputTextDeltaEvent,
 )
 
+from harness2 import engine
 from harness2.config import load_catalog
-from harness2.provider import ChatModel
-from harness2.runtime import run_agent
+from harness2.process import cancellable
+from harness2.provider import ChatModel, ProviderError
+from harness2.runtime import (
+    MAX_ASSISTANT_BYTES,
+    MAX_TOOL_ARGUMENT_BYTES,
+    run_agent,
+)
 from harness2.session_api import SessionAPI
 from harness2.sessions import MemorySession
 from harness2.workspace import WorkspaceTools
@@ -30,44 +38,118 @@ _SESSION_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,127}")
 _ALLOW = "POLICY_ACTION_ALLOW"
 _ASK = "POLICY_ACTION_ASK"
 _MAX_TOOL_OUTPUT = 16_384
+_MAX_IMAGE_BYTES = 5 * 1024 * 1024
+_IMAGE_DATA_URL = re.compile(r"data:image/(?:png|jpeg|gif|webp);base64,")
 
 
 def _new_id(prefix: str) -> str:
     return f"{prefix}_{uuid4().hex}"
 
 
-def _text(content: str | list[dict]) -> str:
+def _content(
+    content: str | list[dict], *, fresh: bool = False
+) -> tuple[str, list[dict]]:
     if isinstance(content, str):
-        return content
-    parts = []
+        return content, []
+    parts, images = [], []
     for block in content:
-        if block.get("type") in {"input_image", "input_file", "input_audio"}:
-            raise ValueError("Harness² accepts text messages and workspace paths.")
-        if isinstance(block.get("text"), str):
+        if not isinstance(block, dict):
+            continue
+        kind = block.get("type")
+        if kind == "input_image" and fresh:
+            url = block.get("image_url")
+            if not isinstance(url, str):
+                raise ValueError("Harness² requires a resolved image URL.")
+            if prefix := _IMAGE_DATA_URL.match(url):
+                encoded = url[prefix.end() :]
+                if len(encoded) > (_MAX_IMAGE_BYTES + 2) // 3 * 4:
+                    raise ValueError("Harness² image exceeds the 5 MiB limit.")
+                try:
+                    raw = base64.b64decode(encoded, validate=True)
+                except (ValueError, TypeError):
+                    raise ValueError("Harness² received invalid image data.") from None
+                if not 0 < len(raw) <= _MAX_IMAGE_BYTES:
+                    raise ValueError(
+                        "Harness² image must contain up to 5 MiB of image data."
+                    )
+            elif not url.startswith("https://") or len(url) > 8192:
+                raise ValueError("Harness² requires an HTTPS image URL or image data.")
+            image = {"url": url}
+            if block.get("detail") in ("auto", "low", "high"):
+                image["detail"] = block["detail"]
+            images.append({"type": "image_url", "image_url": image})
+            if len(images) > 4:
+                raise ValueError("Harness² accepts up to four images per request.")
+        elif kind in {"input_file", "input_audio"} and fresh:
+            raise ValueError("Harness² accepts text, images and workspace paths.")
+        elif isinstance(block.get("text"), str):
             parts.append(block["text"])
-    return "\n".join(parts)
+    return "\n".join(parts), images
 
 
-def _messages(input_value: str | list[dict]) -> tuple[list[dict], str]:
+def _messages(input_value: str | list[dict]) -> tuple[list[dict], str, list[dict]]:
     # The runner sends Responses items. Accept role-only messages from direct clients too.
     if isinstance(input_value, list):
         input_value = [
             {"type": "message", **item} if "role" in item else item
             for item in input_value
         ]
-    messages = [
-        {"role": message["role"], "content": _text(message["content"])}
-        for message in _translate_input_to_messages(
-            input_value,
-            preserve_empty_initiating_message=True,
-            preserve_content_blocks=True,
-        )
-        if message["role"] in {"user", "assistant", "system", "developer"}
-    ]
-    prompt = (
-        messages.pop()["content"] if messages and messages[-1]["role"] == "user" else ""
+    translated = _translate_input_to_messages(
+        input_value,
+        include_tool_history=True,
+        preserve_empty_initiating_message=True,
+        preserve_content_blocks=True,
     )
-    return messages, prompt
+    prompt, images = "", []
+    if translated and translated[-1]["role"] == "user":
+        prompt, images = _content(translated.pop()["content"], fresh=True)
+    history = []
+    pending = {}
+    for message in translated:
+        role, content = message["role"], message["content"]
+        call_id = message.get("metadata", {}).get("call_id")
+        if role == "tool_call" and call_id and content["tool"] != "harness2_verify":
+            pending[call_id] = {
+                "id": call_id,
+                "type": "function",
+                "function": {
+                    "name": content["tool"],
+                    "arguments": json.dumps(content["args"]),
+                },
+            }
+        elif role == "tool_result" and call_id in pending:
+            call = pending.pop(call_id)
+            history.extend(
+                [
+                    {"role": "assistant", "content": None, "tool_calls": [call]},
+                    {"role": "tool", "tool_call_id": call_id, "content": content},
+                ]
+            )
+        elif role in {"user", "assistant"}:
+            pending.clear()
+            text, _ = _content(content)
+            if text:
+                history.append({"role": role, "content": text})
+    if images and not prompt.strip():
+        prompt = "Review the attached image."
+    return history, prompt, images
+
+
+def _runner_api_key() -> str | None:
+    key = os.environ.get("H2_API_KEY")
+    key_file = os.environ.get("H2_API_KEY_FILE")
+    if not key_file:
+        return key
+    if key is not None:
+        raise ValueError("Set only one of H2_API_KEY and H2_API_KEY_FILE.")
+    try:
+        with Path(key_file).open(encoding="utf-8") as stream:
+            key = stream.read(8194)
+    except (OSError, UnicodeError):
+        raise ValueError("No readable Harness² inference API key.") from None
+    if len(key) >= 8194:
+        raise ValueError("Invalid inference API key.")
+    return key.rstrip("\r\n")
 
 
 async def _authorize(ctx: TurnContext, phase: str, data: dict, *, subject: str):
@@ -90,6 +172,51 @@ async def _authorize(ctx: TurnContext, phase: str, data: dict, *, subject: str):
 
 def _emit_item(ctx: TurnContext, item: dict) -> None:
     ctx.emit(OutputItemDoneEvent(type="response.output_item.done", item=item))
+
+
+class OmnigentWorkspace(WorkspaceTools):
+    """Add learned resource tools to the runner's catalog-based workspace."""
+
+    def schemas(self) -> list[dict]:
+        resources = {"use_skill": "Retrieve saved advisory guidance by ID."}
+        if self.checks_enabled:
+            resources["run_workflow"] = "Run a saved workflow of approved checks by ID."
+        return [
+            *super().schemas(),
+            *(
+                {
+                    "type": "function",
+                    "function": {
+                        "name": name,
+                        "description": description,
+                        "parameters": {
+                            "type": "object",
+                            "properties": {"id": {"type": "string"}},
+                            "required": ["id"],
+                            "additionalProperties": False,
+                        },
+                    },
+                }
+                for name, description in resources.items()
+            ),
+        ]
+
+    async def call(self, name: str, arguments: dict) -> dict:
+        if name not in {"use_skill", "run_workflow"}:
+            return await super().call(name, arguments)
+        if arguments.keys() != {"id"}:
+            raise ValueError("Provide a single learned resource ID.")
+        spec = (await self.snapshot())["spec"]
+        allowed = set(self._catalog)
+        if name == "use_skill":
+            return {"guidance": engine.skill_guidance(spec, arguments["id"], allowed)}
+        if not self.checks_enabled:
+            raise ValueError("Runner workflows require an approved check catalog.")
+        checks = engine.workflow_plan(spec, arguments["id"], allowed)
+        receipts = await cancellable(
+            engine.run_checks, checks, self._catalog, self._workspace
+        )
+        return {"receipts": receipts}
 
 
 class OmnigentTools:
@@ -156,7 +283,27 @@ class OmnigentTools:
             authorized, denial = await self.tool_policy("run_checks", {})
             if authorized != {}:
                 raise ValueError(denial or "Unsupported check transformation.")
-        return await self.workspace.verify()
+        receipts = await self.workspace.verify()
+        if receipts:
+            data = {
+                "name": "run_checks",
+                "arguments": {},
+                "result": {"receipts": receipts},
+            }
+            verdict, allowed = await _authorize(
+                self.ctx,
+                "PHASE_TOOL_RESULT",
+                data,
+                subject="the completion check results",
+            )
+            if not allowed or (
+                verdict.data
+                and verdict.data.get("result", data["result"]) != data["result"]
+            ):
+                raise ValueError(
+                    "Omnigent policy withheld the completion check results."
+                )
+        return receipts
 
     async def call(self, name: str, arguments: dict) -> dict:
         if name not in self.local and name not in self.upstream:
@@ -165,6 +312,13 @@ class OmnigentTools:
         authorized, denial = await self.tool_policy(name, arguments)
         if authorized is None:
             return {"error": denial}
+        if name == "run_workflow" and name in self.local:
+            checks_allowed, denial = await self.tool_policy("run_checks", {})
+            if checks_allowed != {}:
+                return {
+                    "error": denial
+                    or "Omnigent policy withheld approval to run checks."
+                }
         call_id = _new_id("call")
         encoded = json.dumps(authorized)
         if name in self.upstream:
@@ -185,7 +339,10 @@ class OmnigentTools:
             "status": "in_progress",
         }
         _emit_item(self.ctx, item)
-        result = await self.workspace.call(name, authorized)
+        try:
+            result = await self.workspace.call(name, authorized)
+        except (OSError, RuntimeError, ValueError):
+            result = {"error": "Harness² could not complete the local tool."}
         verdict, allowed = await _authorize(
             self.ctx,
             "PHASE_TOOL_RESULT",
@@ -247,7 +404,9 @@ class Harness2App(HarnessApp):
             allow_insecure_http=os.environ.get("H2_ALLOW_INSECURE_HTTP") == "1",
         )
 
-    async def _drive(self, request: CreateResponseRequest, ctx: TurnContext) -> dict:
+    async def _drive(
+        self, request: CreateResponseRequest, ctx: TurnContext
+    ) -> tuple[dict, list[str]]:
         session_id = ctx.session_id
         if not session_id or not _SESSION_ID.fullmatch(session_id):
             raise ValueError("Harness² requires a validated Omnigent session ID.")
@@ -274,8 +433,21 @@ class Harness2App(HarnessApp):
             raise ValueError(
                 "The selected model is outside the runner's Harness² model allowlist."
             )
+        chunks: list[str] = []
+        chunk_bytes = 0
+
+        async def capture(text: str) -> None:
+            nonlocal chunk_bytes
+            chunk_bytes += len(text.encode("utf-8"))
+            if chunk_bytes <= MAX_ASSISTANT_BYTES:
+                chunks.append(text)
+
         provider = ChatModel(
-            base_url=base_url, model=selected, api_key=os.environ.get("H2_API_KEY")
+            base_url=base_url,
+            model=selected,
+            api_key=_runner_api_key(),
+            reasoning_effort=(request.reasoning or {}).get("effort"),
+            on_delta=capture,
         )
 
         workspace = Path(
@@ -306,58 +478,160 @@ class Harness2App(HarnessApp):
                 )
             if set(snapshot["allowed_checks"]) != catalog.keys():
                 raise ValueError("Harness² catalog does not match the bound session.")
-            work = WorkspaceTools(
+            work = OmnigentWorkspace(
                 workspace=workspace, catalog=catalog, session=session, files=False
             )
             tools = OmnigentTools(
                 ctx, request.model or "harness2", work, request.tools or []
             )
-            history, prompt = _messages(request.input)
+            history, prompt, images = _messages(request.input)
+            injections: asyncio.Queue[tuple[str | None, str]] = asyncio.Queue(maxsize=8)
+            awaiting_ack: list[tuple[str, str]] = []
+            cost_complete = True
+
+            async def watch_injections() -> None:
+                seen = set()
+                while injection := await ctx.next_injection():
+                    injection_id = injection.injection_id
+                    if injection_id and injection_id in seen:
+                        continue
+                    try:
+                        _, text, attachments = _messages(injection.input)
+                    except ValueError:
+                        return
+                    if (
+                        attachments
+                        or not text.strip()
+                        or len(json.dumps(text)) > MAX_TOOL_ARGUMENT_BYTES
+                    ):
+                        # The runner keeps this input buffered for an ordinary next turn.
+                        return
+                    await injections.put((injection_id, text))
+                    if injection_id:
+                        seen.add(injection_id)
+
+            def steer() -> str | None:
+                if ctx.cancelled.is_set():
+                    raise asyncio.CancelledError
+                try:
+                    injection_id, text = injections.get_nowait()
+                except asyncio.QueueEmpty:
+                    return None
+                if injection_id:
+                    awaiting_ack.append((injection_id, text))
+                return text
 
             async def model(messages: list[dict], schemas: list[dict]) -> dict:
+                nonlocal chunk_bytes, cost_complete
+                chunks.clear()
+                chunk_bytes = 0
+                latest = next(
+                    message["content"]
+                    for message in reversed(messages)
+                    if message["role"] == "user"
+                )
+                text, _ = _content(latest)
+                payload = {
+                    "model": selected,
+                    "messages_count": len(messages),
+                    "tools_count": len(schemas),
+                    "system_prompt_preview": (request.instructions or "")[:200],
+                    "last_user_message": text[:500],
+                }
                 verdict, allowed = await _authorize(
                     ctx,
                     "PHASE_LLM_REQUEST",
-                    {
-                        "model": selected,
-                        "messages_count": len(messages),
-                        "tools_count": len(schemas),
-                        "system_prompt_preview": (request.instructions or "")[:200],
-                        "last_user_message": prompt[:500],
-                    },
+                    payload,
                     subject=f"an inference request to {selected}",
                 )
                 if not allowed:
-                    raise ValueError(
-                        verdict.reason
-                        or "Omnigent policy denied the inference request."
+                    raise ProviderError("Omnigent policy denied the inference request.")
+                if verdict.data and any(
+                    payload.get(key) != value for key, value in verdict.data.items()
+                ):
+                    raise ProviderError(
+                        "Omnigent policy returned an unsupported inference request transformation."
                     )
+                for injection_id, text in awaiting_ack:
+                    if any(
+                        message["role"] == "user" and message["content"] == text
+                        for message in messages
+                    ):
+                        ctx.emit(
+                            InjectionConsumedEvent(
+                                type="injection.consumed", injection_id=injection_id
+                            )
+                        )
+                awaiting_ack.clear()
                 response = await provider(messages, schemas)
-                if usage := getattr(provider, "last_usage", None):
+                usage = model.last_usage = getattr(provider, "last_usage", None)
+                if not isinstance(usage, dict) or "cost_usd" not in usage:
+                    cost_complete = False
+                    if ctx.provider_usage:
+                        ctx.provider_usage.pop("cost_usd", None)
+                if isinstance(usage, dict) and usage:
                     total = ctx.provider_usage or {"model": selected}
+                    cached = {
+                        key: usage[key]
+                        for key in (
+                            "cache_creation_input_tokens",
+                            "cache_read_input_tokens",
+                        )
+                        if key in usage
+                    }
                     for key, source in (
-                        ("input_tokens", "prompt_tokens"),
                         ("output_tokens", "completion_tokens"),
                         ("total_tokens", "total_tokens"),
+                        *((key, key) for key in cached),
                     ):
-                        total[key] = total.get(key, 0) + usage.get(source, 0)
+                        if source in usage:
+                            total[key] = total.get(key, 0) + usage[source]
+                    if "prompt_tokens" in usage:
+                        uncached = usage["prompt_tokens"] - sum(cached.values())
+                        total["input_tokens"] = total.get("input_tokens", 0) + uncached
+                    if "total_tokens" in usage:
+                        total["context_tokens"] = usage["total_tokens"]
+                    if cost_complete:
+                        total["cost_usd"] = total.get("cost_usd", 0) + usage["cost_usd"]
                     ctx.provider_usage = total
+                original_text = response.get("content")
+                body = original_text if isinstance(original_text, str) else ""
+                payload = {
+                    "model": selected,
+                    "text_preview": body[:500],
+                    "text": body[:MAX_ASSISTANT_BYTES],
+                    "tool_calls_count": len(response.get("tool_calls") or []),
+                }
                 verdict, allowed = await _authorize(
                     ctx,
                     "PHASE_LLM_RESPONSE",
-                    {
-                        "model": selected,
-                        "text_preview": str(response.get("content") or "")[:500],
-                        "tool_calls_count": len(response.get("tool_calls") or []),
-                    },
+                    payload,
                     subject=f"the inference response from {selected}",
                 )
                 if not allowed:
-                    raise ValueError(
-                        verdict.reason
-                        or "Omnigent policy denied the inference response."
+                    raise ProviderError(
+                        "Omnigent policy denied the inference response."
                     )
+                if verdict.data:
+                    if any(
+                        key != "text" and payload.get(key) != value
+                        for key, value in verdict.data.items()
+                    ):
+                        raise ProviderError(
+                            "Omnigent policy returned an unsupported inference response transformation."
+                        )
+                    revised = verdict.data.get("text", body)
+                    if not isinstance(revised, str):
+                        raise ProviderError(
+                            "Omnigent policy returned an invalid inference response."
+                        )
+                    if revised != body:
+                        chunks.clear()
+                        response = {**response, "content": revised}
                 return response
+
+            model.context_window = getattr(provider, "context_window", None)
+            model.last_usage = None
 
             async def progress(event: dict) -> None:
                 if event["type"] == "checks" and event.get("receipts"):
@@ -385,14 +659,24 @@ class Harness2App(HarnessApp):
                         },
                     )
 
-            return await run_agent(
-                model=model,
-                tools=tools,
-                prompt=prompt,
-                instructions=request.instructions or "",
-                history=history,
-                on_event=progress,
-            )
+            watcher = asyncio.create_task(watch_injections())
+            try:
+                result = await run_agent(
+                    model=model,
+                    tools=tools,
+                    prompt=prompt,
+                    instructions=request.instructions or "",
+                    history=history,
+                    on_event=progress,
+                    steering=steer,
+                    images=images,
+                )
+            finally:
+                watcher.cancel()
+                await asyncio.gather(watcher, return_exceptions=True)
+            if result["status"] == "completed" and "".join(chunks) == result["text"]:
+                return result, chunks
+            return result, []
         finally:
             if isinstance(session, SessionAPI):
                 session.close()
@@ -406,14 +690,16 @@ class Harness2App(HarnessApp):
             await asyncio.wait({task, interrupt}, return_when=asyncio.FIRST_COMPLETED)
             if ctx.cancelled.is_set():
                 return
-            result = await task
+            result, chunks = await task
         finally:
             for pending in (task, interrupt):
                 if not pending.done():
                     pending.cancel()
             await asyncio.gather(task, interrupt, return_exceptions=True)
-        text = result["text"]
-        if text:
+        # Publish only the response approved by Omnigent policy and the completion gate.
+        for text in chunks or [result["text"]]:
+            if not text:
+                continue
             ctx.emit(
                 OutputTextDeltaEvent(type="response.output_text.delta", delta=text)
             )

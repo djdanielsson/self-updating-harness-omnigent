@@ -1,19 +1,59 @@
-"""Direct Chat Completions inference for the Harness² loop."""
+"""Direct inference transports for the Harness² loop."""
 
 import asyncio
 import json
 import math
+import os
+import re
+import ssl
 from collections.abc import AsyncIterator, Awaitable, Callable
+from datetime import UTC, datetime
+from email.utils import parsedate_to_datetime
 from ipaddress import ip_address
 
 import httpx
 
+from .provider_protocols import AnthropicProtocol, Completion, ResponsesProtocol
+
 MAX_RESPONSE_BYTES = 512 * 1024
 _INVALID_RESPONSE = "Inference provider returned an invalid response."
+_REQUEST_FAILED = "Inference provider request failed."
+_TIMED_OUT = "Inference provider timed out."
+_RETRYABLE_STATUSES = {408, 429, 500, 502, 503, 504, 529}
+_RETRYABLE_ERRORS = (
+    httpx.NetworkError,
+    httpx.TimeoutException,
+    httpx.RemoteProtocolError,
+)
+_ENDPOINTS = {
+    "chat": b"/chat/completions",
+    "responses": b"/responses",
+    "anthropic": b"/messages",
+    "ollama": b"/chat/completions",
+}
+_HEADER_NAME = re.compile(r"[!#$%&'*+.^_\x60|~0-9A-Za-z-]+")
+_RESERVED_HEADERS = {
+    "accept",
+    "accept-encoding",
+    "connection",
+    "content-encoding",
+    "content-length",
+    "content-type",
+    "host",
+    "proxy-authorization",
+    "transfer-encoding",
+    "upgrade",
+}
 
 
 class ProviderError(RuntimeError):
     """A sanitized error that can be reported by the runner."""
+
+
+class _TransientError(ProviderError):
+    def __init__(self, message: str, retry_after: float = 0) -> None:
+        super().__init__(message)
+        self.retry_after = retry_after
 
 
 def _loopback(host: str) -> bool:
@@ -170,6 +210,84 @@ async def _stream_completion(
     return message, reason, usage
 
 
+def _number(name: str, value, default, conversion, minimum, maximum):
+    if value is None:
+        configured = os.environ.get(name)
+        if configured is None:
+            return default
+        try:
+            value = conversion(configured)
+        except (ValueError, OverflowError):
+            raise ValueError(f"Invalid {name}") from None
+    types = (int,) if conversion is int else (int, float)
+    if type(value) not in types or not minimum <= value <= maximum:
+        raise ValueError(f"Invalid {name}")
+    return value
+
+
+def _configured_headers(headers: dict[str, str] | None) -> dict[str, str]:
+    if headers is None:
+        try:
+            headers = json.loads(os.environ.get("H2_HEADERS", "{}"))
+        except (ValueError, RecursionError):
+            raise ValueError("Invalid inference headers") from None
+    if not isinstance(headers, dict) or len(headers) > 32:
+        raise ValueError("Invalid inference headers")
+    normalized = {}
+    for name, value in headers.items():
+        if (
+            not isinstance(name, str)
+            or len(name) > 128
+            or not _HEADER_NAME.fullmatch(name)
+        ):
+            raise ValueError("Invalid inference header name")
+        name = name.lower()
+        if name in _RESERVED_HEADERS or name in normalized:
+            raise ValueError("Invalid inference header name")
+        if (
+            not isinstance(value, str)
+            or len(value) > 8192
+            or not value.isascii()
+            or (value and not value.isprintable())
+            or value != value.strip()
+        ):
+            raise ValueError("Invalid inference header value")
+        normalized[name] = value
+    return normalized
+
+
+def _retry_after(response: httpx.Response) -> float:
+    value = response.headers.get("Retry-After")
+    if not value:
+        return 0
+    try:
+        delay = float(value)
+    except ValueError:
+        try:
+            date = parsedate_to_datetime(value)
+            delay = (date.astimezone(UTC) - datetime.now(UTC)).total_seconds()
+        except (TypeError, ValueError, OverflowError):
+            return 0
+    return max(delay, 0) if math.isfinite(delay) else 0
+
+
+async def _events(response: httpx.Response) -> AsyncIterator[dict]:
+    async for data in _sse_data(response):
+        data = data.strip()
+        if data == b"[DONE]":
+            return
+        if data:
+            event = json.loads(data.decode("utf-8"))
+            if not isinstance(event, dict):
+                raise ValueError
+            yield event
+
+
+def _chat_completion(completion: dict) -> Completion:
+    choice = completion["choices"][0]
+    return choice["message"], choice.get("finish_reason"), completion.get("usage")
+
+
 class ChatModel:
     """Call a provider and stream assistant text when an on_delta callback is supplied."""
 
@@ -181,6 +299,16 @@ class ChatModel:
         api_key: str | None = None,
         timeout: float = 90,
         on_delta: Callable[[str], Awaitable[None]] | None = None,
+        provider: str | None = None,
+        context_window: int | None = None,
+        reasoning_effort: str | None = None,
+        ca_bundle: str | None = None,
+        headers: dict[str, str] | None = None,
+        max_retries: int | None = None,
+        requests_per_minute: float | None = None,
+        input_cost_per_million: float | None = None,
+        output_cost_per_million: float | None = None,
+        max_output_tokens: int | None = None,
     ) -> None:
         try:
             url = httpx.URL(base_url)
@@ -209,32 +337,254 @@ class ChatModel:
             or " " in api_key
         ):
             raise ValueError("Invalid inference API key")
-        if not math.isfinite(timeout) or timeout <= 0:
+        if type(timeout) not in (float, int) or not 0 < timeout < math.inf:
             raise ValueError("Inference timeout must be positive and finite")
 
-        self._url = url.copy_with(
-            raw_path=url.raw_path.rstrip(b"/") + b"/chat/completions"
+        provider = (
+            os.environ.get("H2_PROVIDER", "chat") if provider is None else provider
         )
-        self._model = model
-        self._headers = {"Accept": "application/json", "Accept-Encoding": "identity"}
-        if on_delta is not None:
-            self._headers["Accept"] = "text/event-stream, application/json"
+        if not isinstance(provider, str) or provider not in _ENDPOINTS:
+            raise ValueError("Invalid H2_PROVIDER")
+        if reasoning_effort is None:
+            reasoning_effort = os.environ.get("H2_REASONING_EFFORT")
+        if reasoning_effort is not None and reasoning_effort not in (
+            "none",
+            "minimal",
+            "low",
+            "medium",
+            "high",
+            "xhigh",
+            "max",
+        ):
+            raise ValueError("Invalid H2_REASONING_EFFORT")
+        max_output_tokens = _number(
+            "H2_MAX_OUTPUT_TOKENS", max_output_tokens, None, int, 1, 1_000_000_000
+        )
+        self.context_window = _number(
+            "H2_CONTEXT_WINDOW", context_window, None, int, 1, 1_000_000_000
+        )
+        self._max_retries = _number("H2_MAX_RETRIES", max_retries, 2, int, 0, 5)
+        rpm = _number(
+            "H2_REQUESTS_PER_MINUTE", requests_per_minute, 0, float, 0, 1_000_000
+        )
+        self._interval = 60 / rpm if rpm else 0
+        self._rate_lock = asyncio.Lock()
+        self._next_request = 0.0
+        self._input_price = _number(
+            "H2_INPUT_COST_PER_MILLION",
+            input_cost_per_million,
+            None,
+            float,
+            0,
+            1_000_000,
+        )
+        self._output_price = _number(
+            "H2_OUTPUT_COST_PER_MILLION",
+            output_cost_per_million,
+            None,
+            float,
+            0,
+            1_000_000,
+        )
+
+        self._headers = _configured_headers(headers)
+        self._headers["Accept"] = (
+            "text/event-stream, application/json"
+            if on_delta is not None
+            else "application/json"
+        )
+        self._headers["Accept-Encoding"] = "identity"
+        ca_bundle = os.environ.get("H2_CA_BUNDLE") if ca_bundle is None else ca_bundle
+        self._verify: bool | ssl.SSLContext = True
+        if ca_bundle is not None:
+            try:
+                self._verify = ssl.create_default_context(cafile=ca_bundle)
+            except (OSError, TypeError, ValueError):
+                raise ValueError("Invalid inference CA bundle") from None
+
+        self._native: ResponsesProtocol | AnthropicProtocol | None = None
+        if provider == "responses":
+            responses_effort = (
+                "xhigh" if reasoning_effort == "max" else reasoning_effort
+            )
+            self._native = ResponsesProtocol(responses_effort)
+        elif provider == "anthropic":
+            limit = max_output_tokens or 8192
+            self._native = AnthropicProtocol(model, reasoning_effort, limit)
+            self._headers.setdefault("anthropic-version", "2023-06-01")
         if api_key is not None:
-            self._headers["Authorization"] = f"Bearer {api_key}"
+            key, value = (
+                ("x-api-key", api_key)
+                if provider == "anthropic"
+                else ("authorization", f"Bearer {api_key}")
+            )
+            self._headers[key] = value
+
+        base_path = url.raw_path.rstrip(b"/")
+        if not base_path and (
+            provider in ("anthropic", "ollama") or url.host == "api.openai.com"
+        ):
+            base_path = b"/v1"
+        self._url = url.copy_with(raw_path=base_path + _ENDPOINTS[provider])
+        self._provider = provider
+        self._model = model
         self._timeout = timeout
         self._on_delta = on_delta
-        self.last_usage: dict[str, int] | None = None
+        self._effort = reasoning_effort
+        self._max_output = max_output_tokens
+        self._stream_usage = (
+            os.environ.get(
+                "H2_STREAM_USAGE",
+                "1" if provider == "ollama" or url.host == "api.openai.com" else "0",
+            )
+            == "1"
+        )
+        self.last_usage: dict[str, int | float] | None = None
+
+    def _payload(self, messages: list[dict], tools: list[dict]) -> dict:
+        payload = {"model": self._model, "stream": self._on_delta is not None}
+        if self._native:
+            payload.update(self._native.payload(messages, tools))
+            if self._provider == "responses" and self._max_output is not None:
+                payload["max_output_tokens"] = self._max_output
+            return payload
+
+        payload["messages"] = messages
+        if tools:
+            payload["tools"] = tools
+        if self._effort:
+            payload["reasoning_effort"] = (
+                "xhigh"
+                if self._provider == "chat" and self._effort == "max"
+                else self._effort
+            )
+        if self._max_output is not None:
+            name = (
+                "max_tokens" if self._provider == "ollama" else "max_completion_tokens"
+            )
+            payload[name] = self._max_output
+        if self._on_delta is not None and self._stream_usage:
+            payload["stream_options"] = {"include_usage": True}
+        return payload
+
+    async def _pace(self) -> None:
+        if not self._interval:
+            return
+        loop = asyncio.get_running_loop()
+        async with self._rate_lock:
+            delay = self._next_request - loop.time()
+            if delay > 0:
+                await asyncio.sleep(delay)
+            self._next_request = loop.time() + self._interval
+
+    async def _request(
+        self,
+        client: httpx.AsyncClient,
+        payload: dict,
+        preview: Callable[[str], Awaitable[None]],
+    ) -> Completion:
+        async with client.stream("POST", self._url, json=payload) as response:
+            if not response.is_success:
+                error = f"Inference provider returned HTTP {response.status_code}."
+                if response.status_code in _RETRYABLE_STATUSES:
+                    raise _TransientError(error, _retry_after(response))
+                raise ProviderError(error)
+            media_type = response.headers.get("Content-Type", "").split(";", 1)[0]
+            stream = (
+                self._on_delta is not None
+                and media_type.strip().lower() == "text/event-stream"
+            )
+            if stream and self._native is None:
+                return await _stream_completion(response, preview)
+            try:
+                if stream:
+                    completion = await self._native.stream(_events(response), preview)
+                else:
+                    data = bytearray()
+                    async for chunk in _response_chunks(response, chunk_size=16384):
+                        data.extend(chunk)
+                    completion = json.loads(data)
+                if self._native:
+                    return self._native.completion(completion)
+                return _chat_completion(completion)
+            except (
+                AttributeError,
+                IndexError,
+                KeyError,
+                TypeError,
+                ValueError,
+                RecursionError,
+            ):
+                raise ProviderError(_INVALID_RESPONSE) from None
+
+    async def _complete(self, client: httpx.AsyncClient, payload: dict) -> Completion:
+        previewed = False
+
+        async def preview(text: str) -> None:
+            nonlocal previewed
+            previewed = True
+            await self._on_delta(text)
+
+        for attempt in range(self._max_retries + 1):
+            await self._pace()
+            try:
+                return await self._request(client, payload, preview)
+            except _TransientError as exc:
+                error, retry_after = str(exc), exc.retry_after
+            except _RETRYABLE_ERRORS as exc:
+                error = (
+                    _TIMED_OUT
+                    if isinstance(exc, httpx.TimeoutException)
+                    else _REQUEST_FAILED
+                )
+                retry_after = 0
+            except (httpx.HTTPError, httpx.InvalidURL):
+                raise ProviderError(_REQUEST_FAILED) from None
+
+            if previewed or attempt == self._max_retries or retry_after > 10:
+                raise ProviderError(error)
+            await asyncio.sleep(max(retry_after, 0.5 * 2**attempt))
+
+        raise AssertionError("Inference retries exhausted")
+
+    def _record_usage(self, usage: object) -> None:
+        if not isinstance(usage, dict):
+            return
+        counts = {
+            field: usage[field]
+            for field in (
+                "prompt_tokens",
+                "completion_tokens",
+                "total_tokens",
+                "cache_creation_input_tokens",
+                "cache_read_input_tokens",
+            )
+            if type(usage.get(field)) is int and usage[field] >= 0
+        }
+        prompt = counts.get("prompt_tokens")
+        completion = counts.get("completion_tokens")
+        if prompt is not None and completion is not None:
+            counts.setdefault("total_tokens", prompt + completion)
+            if self._input_price is not None and self._output_price is not None:
+                # An estimate based on the configured blended rates for this model.
+                try:
+                    cost = (
+                        prompt * self._input_price + completion * self._output_price
+                    ) / 1_000_000
+                except OverflowError:
+                    cost = math.inf
+                if math.isfinite(cost):
+                    counts["cost_usd"] = cost
+        self.last_usage = counts or None
 
     async def __call__(self, messages: list[dict], tools: list[dict]) -> dict:
         self.last_usage = None
-        payload = {
-            "model": self._model,
-            "messages": messages,
-            "stream": self._on_delta is not None,
-        }
-        if tools:
-            payload["tools"] = tools
-        data = None
+        try:
+            payload = self._payload(messages, tools)
+        except (AttributeError, KeyError, TypeError, ValueError, RecursionError):
+            raise ProviderError(
+                "Invalid inference request messages or tools."
+            ) from None
         try:
             async with (
                 asyncio.timeout(self._timeout),
@@ -243,39 +593,17 @@ class ChatModel:
                     timeout=self._timeout,
                     trust_env=False,
                     follow_redirects=False,
+                    verify=self._verify,
                 ) as client,
-                client.stream("POST", self._url, json=payload) as response,
             ):
-                if not response.is_success:
-                    raise ProviderError(
-                        f"Inference provider returned HTTP {response.status_code}."
-                    )
-                media_type = response.headers.get("Content-Type", "").split(";", 1)[0]
-                if (
-                    self._on_delta is not None
-                    and media_type.strip().lower() == "text/event-stream"
-                ):
-                    message, reason, usage = await _stream_completion(
-                        response, self._on_delta
-                    )
-                else:
-                    data = bytearray()
-                    async for chunk in _response_chunks(response, chunk_size=16384):
-                        data.extend(chunk)
-        except (TimeoutError, httpx.TimeoutException):
-            raise ProviderError("Inference provider timed out.") from None
-        except (httpx.HTTPError, httpx.InvalidURL):
-            raise ProviderError("Inference provider request failed.") from None
+                message, reason, usage = await self._complete(client, payload)
+        except TimeoutError:
+            raise ProviderError(_TIMED_OUT) from None
+        except (TypeError, ValueError, RecursionError):
+            raise ProviderError(
+                "Invalid inference request messages or tools."
+            ) from None
 
-        if data is not None:
-            try:
-                completion = json.loads(data)
-                choice = completion["choices"][0]
-                message = choice["message"]
-                reason = choice.get("finish_reason")
-                usage = completion.get("usage")
-            except (KeyError, IndexError, TypeError, ValueError, RecursionError):
-                raise ProviderError(_INVALID_RESPONSE) from None
         if not isinstance(message, dict):
             raise ProviderError(
                 "Inference provider returned an invalid assistant message."
@@ -294,11 +622,5 @@ class ChatModel:
             raise ProviderError(
                 "Inference provider returned an empty tool call response."
             )
-        if isinstance(usage, dict):
-            counts = {
-                field: usage[field]
-                for field in ("prompt_tokens", "completion_tokens", "total_tokens")
-                if type(usage.get(field)) is int and usage[field] >= 0
-            }
-            self.last_usage = counts or None
+        self._record_usage(usage)
         return message

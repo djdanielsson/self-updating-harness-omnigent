@@ -1,6 +1,7 @@
 """Bounded workspace operations and session tools for the standalone harness."""
 
 import asyncio
+import json
 import os
 import re
 import secrets
@@ -8,19 +9,50 @@ import stat
 from collections.abc import Iterator
 from contextlib import contextmanager
 from copy import deepcopy
+from dataclasses import dataclass
 from hashlib import sha256
 from pathlib import Path
 from threading import Event, RLock
 from typing import Any
 
 from . import engine
+from .workspace_git import Git
+from .workspace_history import (
+    Change,
+    Entry,
+    WorkspaceHistory,
+    cumulative_diff,
+    reverse,
+    text_diff,
+)
 
 MAX_FILE_BYTES = 1024 * 1024
 MAX_READ_BYTES = 24_000
 MAX_DIRECTORY_ENTRIES = 200
 MAX_DIRECTORY_SCAN = 4096
 MAX_READ_LINES = 500
+MAX_EDIT_FILES = 8
+MAX_SEARCH_BYTES = 8 * MAX_FILE_BYTES
+_TOOL_OUTPUT_BUDGET = 10_000
+_REFERENCE = re.compile(
+    r"""(?<![\w@])@(?:"([^"\n]+)"|'([^'\n]+)'|([^\s`"'<>()[\]{}]+))"""
+)
 _DIGEST = re.compile(r"[0-9a-f]{64}")
+_IGNORED_DIRECTORIES = frozenset(
+    {
+        ".cache",
+        ".mypy_cache",
+        ".pytest_cache",
+        ".ruff_cache",
+        ".tox",
+        ".venv",
+        "__pycache__",
+        "build",
+        "dist",
+        "node_modules",
+        "venv",
+    }
+)
 _BLOCKED_NAMES = frozenset(
     {
         ".agents",
@@ -45,20 +77,63 @@ _DIRECTORY_FLAGS = (
 _READ_FLAGS = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
 
 _PATH = {"type": "string", "description": "Normalized workspace-relative POSIX path."}
+_ROOT_PATH = _PATH | {"default": "."}
+_LIMIT = {
+    "type": "integer",
+    "minimum": 1,
+    "maximum": MAX_DIRECTORY_ENTRIES,
+    "default": 100,
+}
 _EXPECTED_DIGEST = {"type": "string", "pattern": "^[0-9a-f]{64}$"}
+_EDIT_FIELDS = {
+    "path": _PATH,
+    "expected_digest": _EXPECTED_DIGEST,
+    "old": {"type": "string", "minLength": 1},
+    "new": {"type": "string"},
+}
 
 # Each entry supplies an OpenAI-compatible description, properties and required fields.
 _FILE_TOOLS = {
     "list_files": (
         "List immediate workspace files and directories. Use '.' for the root.",
+        {"path": _ROOT_PATH, "limit": _LIMIT},
+        [],
+    ),
+    "find_files": (
+        "Find workspace files recursively by glob. A bare glob like '*.py' matches at any depth.",
         {
-            "path": _PATH | {"default": "."},
-            "limit": {
-                "type": "integer",
-                "minimum": 1,
-                "maximum": MAX_DIRECTORY_ENTRIES,
-                "default": 100,
-            },
+            "path": _ROOT_PATH,
+            "pattern": {"type": "string", "default": "**"},
+            "limit": _LIMIT,
+        },
+        [],
+    ),
+    "grep": (
+        "Search UTF-8 workspace files recursively for literal text and return matching lines.",
+        {
+            "query": {"type": "string", "minLength": 1, "maxLength": 512},
+            "path": _ROOT_PATH,
+            "pattern": {"type": "string", "default": "**"},
+            "ignore_case": {"type": "boolean", "default": False},
+            "limit": _LIMIT,
+        },
+        ["query"],
+    ),
+    "git_status": (
+        "Show staged, unstaged and untracked paths in the workspace.",
+        {"path": _ROOT_PATH},
+        [],
+    ),
+    "git_diff": (
+        "Show a bounded text diff of unstaged or staged Git changes in the workspace.",
+        {"path": _ROOT_PATH, "staged": {"type": "boolean", "default": False}},
+        [],
+    ),
+    "git_log": (
+        "Show recent Git commit hashes and subjects for the workspace.",
+        {
+            "path": _ROOT_PATH,
+            "limit": {"type": "integer", "minimum": 1, "maximum": 50, "default": 10},
         },
         [],
     ),
@@ -78,18 +153,45 @@ _FILE_TOOLS = {
     ),
     "edit_file": (
         "Replace exactly one occurrence of old with new. Use the current digest from read_file.",
+        _EDIT_FIELDS,
+        list(_EDIT_FIELDS),
+    ),
+    "edit_files": (
+        "Apply one exact replacement to each of several files as a single transaction.",
         {
-            "path": _PATH,
-            "expected_digest": _EXPECTED_DIGEST,
-            "old": {"type": "string", "minLength": 1},
-            "new": {"type": "string"},
+            "edits": {
+                "type": "array",
+                "minItems": 1,
+                "maxItems": MAX_EDIT_FILES,
+                "items": {
+                    "type": "object",
+                    "properties": _EDIT_FIELDS,
+                    "required": list(_EDIT_FIELDS),
+                    "additionalProperties": False,
+                },
+            }
         },
-        ["path", "expected_digest", "old", "new"],
+        ["edits"],
     ),
     "create_file": (
         "Create a UTF-8 file inside an existing workspace directory. The path must be unused.",
         {"path": _PATH, "content": {"type": "string"}},
         ["path", "content"],
+    ),
+    "move_file": (
+        "Move a UTF-8 file into an existing workspace directory without overwriting the destination.",
+        {"path": _PATH, "destination": _PATH, "expected_digest": _EXPECTED_DIGEST},
+        ["path", "destination", "expected_digest"],
+    ),
+    "delete_file": (
+        "Delete a UTF-8 workspace file using the current digest from read_file.",
+        {"path": _PATH, "expected_digest": _EXPECTED_DIGEST},
+        ["path", "expected_digest"],
+    ),
+    "mkdir": (
+        "Create a workspace directory inside an existing directory.",
+        {"path": _PATH},
+        ["path"],
     ),
 }
 _SESSION_TOOLS = {
@@ -120,7 +222,9 @@ _SESSION_TOOLS = {
         [],
     ),
 }
-_WRITES = frozenset({"edit_file", "create_file"})
+_WRITES = frozenset(
+    {"edit_file", "edit_files", "create_file", "move_file", "delete_file", "mkdir"}
+)
 _SNAPSHOT_FIELDS = (
     "session_id",
     "project",
@@ -133,6 +237,8 @@ _SNAPSHOT_FIELDS = (
     "digest",
     "draft_sequence",
     "accepted_patches",
+    "learning_budget",
+    "learning_usage",
 )
 
 
@@ -209,12 +315,12 @@ def _read_data(directory: int, name: str) -> tuple[bytes, os.stat_result]:
         raise ValueError("workspace file changed while reading it")
     if len(raw) > MAX_FILE_BYTES:
         raise ValueError("workspace file exceeds 1 MiB")
-    if b"\0" in raw:
-        raise ValueError("workspace file must contain UTF-8 text")
     return raw, after
 
 
 def _decode(raw: bytes) -> str:
+    if b"\0" in raw:
+        raise ValueError("workspace file must contain UTF-8 text")
     try:
         return raw.decode("utf-8")
     except UnicodeDecodeError:
@@ -237,6 +343,39 @@ def _temporary_file(directory: int, data: bytes, mode: int) -> Iterator[str]:
             pass
 
 
+@dataclass
+class _Scan:
+    remaining: int = MAX_DIRECTORY_SCAN
+    truncated: bool = False
+
+
+def _pattern_parts(pattern: object) -> list[str]:
+    if (
+        not isinstance(pattern, str)
+        or not pattern
+        or len(pattern) > 512
+        or any(not char.isprintable() or char in "\\:" for char in pattern)
+    ):
+        raise ValueError("invalid file glob")
+    parts = pattern.split("/")
+    if len(parts) > 64 or any(part in {"", ".", ".."} for part in parts):
+        raise ValueError("invalid file glob")
+    return ["**", *parts] if len(parts) == 1 else parts
+
+
+def _text_output(text: str, truncated: bool) -> dict:
+    if len(json.dumps(text)) <= _TOOL_OUTPUT_BUDGET:
+        return {"output": text, "truncated": truncated}
+    low, high = 0, len(text)
+    while high - low > 1:
+        middle = (low + high) // 2
+        if len(json.dumps(text[:middle])) <= _TOOL_OUTPUT_BUDGET:
+            low = middle
+        else:
+            high = middle
+    return {"output": text[:low], "truncated": True}
+
+
 class WorkspaceTools:
     """Use a fixed catalog and session binding for one workspace."""
 
@@ -248,6 +387,7 @@ class WorkspaceTools:
         session: Any,
         allow_write: bool = False,
         files: bool = True,
+        checkpoint_dir: Path | None = None,
     ) -> None:
         if files and (os.name != "posix" or not hasattr(os, "O_NOFOLLOW")):
             raise ValueError(
@@ -257,6 +397,11 @@ class WorkspaceTools:
         engine.validate_catalog(catalog)
         self._catalog = deepcopy(catalog)
         self._session = session
+        self._files = files
+        self._allow_write = files and allow_write
+        self._history = WorkspaceHistory(
+            self._workspace, checkpoint_dir if files else None
+        )
         self._tool_specs = dict(_SESSION_TOOLS)
         if files:
             self._tool_specs.update(
@@ -314,6 +459,19 @@ class WorkspaceTools:
     async def verify(self) -> list[dict]:
         return (await self.call("run_checks", {}))["receipts"]
 
+    async def changes(self) -> str:
+        return await asyncio.to_thread(self._changes)
+
+    async def undo(self) -> str:
+        if not self._allow_write:
+            raise ValueError("workspace writes are disabled")
+        return await asyncio.to_thread(self._undo)
+
+    async def instructions(self, prompt: str) -> str:
+        if not self._files:
+            return ""
+        return await asyncio.to_thread(self._instructions, prompt)
+
     def _snapshot(self, operation, *args) -> dict:
         snapshot = operation(*args)
         allowed = snapshot.get("allowed_checks")
@@ -338,8 +496,11 @@ class WorkspaceTools:
             _check_digest(arguments["expected_digest"])
             return self._snapshot(self._session.revert, arguments["expected_digest"])
         try:
+            operation = getattr(self, f"_{name}")
+            if name not in _WRITES:
+                return operation(**arguments)
             with self._lock:
-                return getattr(self, f"_{name}")(**arguments)
+                return operation(**arguments)
         except FileExistsError:
             raise ValueError("workspace file already exists") from None
         except FileNotFoundError:
@@ -360,6 +521,135 @@ class WorkspaceTools:
             yield directory
         finally:
             os.close(directory)
+
+    def _walk(self, parts: list[str], scan: _Scan) -> Iterator[list[str]]:
+        if parts:
+            if any(part.casefold() in _IGNORED_DIRECTORIES for part in parts[:-1]):
+                return
+            with self._directory(parts[:-1]) as parent:
+                info = os.stat(parts[-1], dir_fd=parent, follow_symlinks=False)
+            if _regular(info):
+                yield parts
+                return
+            if parts[-1].casefold() in _IGNORED_DIRECTORIES:
+                return
+        yield from self._walk_directory(parts, scan)
+
+    def _walk_directory(self, parts: list[str], scan: _Scan) -> Iterator[list[str]]:
+        entries = []
+        with self._directory(parts) as directory, os.scandir(directory) as iterator:
+            for entry in iterator:
+                if not scan.remaining:
+                    scan.truncated = True
+                    break
+                scan.remaining -= 1
+                relative = [*parts, entry.name]
+                if (
+                    not _component_allowed(entry.name)
+                    or len(relative) > 64
+                    or len("/".join(relative)) > engine.MAX_PATH_LENGTH
+                ):
+                    continue
+                try:
+                    info = entry.stat(follow_symlinks=False)
+                except OSError:
+                    continue
+                if _regular(info):
+                    entries.append((relative, False))
+                elif (
+                    stat.S_ISDIR(info.st_mode)
+                    and entry.name.casefold() not in _IGNORED_DIRECTORIES
+                ):
+                    entries.append((relative, True))
+        for relative, nested in sorted(entries):
+            if not nested:
+                yield relative
+            elif scan.remaining:
+                try:
+                    yield from self._walk_directory(relative, scan)
+                except OSError:
+                    continue
+            else:
+                scan.truncated = True
+
+    def _matching_files(
+        self, path: str, pattern: str, scan: _Scan
+    ) -> Iterator[list[str]]:
+        root = [] if path == "." else _path_parts(path)
+        glob = _pattern_parts(pattern)
+        for parts in self._walk(root, scan):
+            relative = parts[len(root) :] if len(parts) > len(root) else parts[-1:]
+            if engine._glob_matches(glob, relative):
+                yield parts
+
+    def _find_files(
+        self, path: str = ".", pattern: str = "**", limit: int = 100
+    ) -> dict:
+        _integer(limit, "limit", 1, MAX_DIRECTORY_ENTRIES)
+        scan = _Scan()
+        files = []
+        budget = _TOOL_OUTPUT_BUDGET
+        for parts in self._matching_files(path, pattern, scan):
+            relative = "/".join(parts)
+            budget -= len(json.dumps(relative)) + 1
+            if len(files) == limit or budget < 0:
+                scan.truncated = True
+                break
+            files.append(relative)
+        return {"files": files, "truncated": scan.truncated}
+
+    def _grep(
+        self,
+        query: str,
+        path: str = ".",
+        pattern: str = "**",
+        ignore_case: bool = False,
+        limit: int = 100,
+    ) -> dict:
+        _integer(limit, "limit", 1, MAX_DIRECTORY_ENTRIES)
+        if (
+            not isinstance(query, str)
+            or not 1 <= len(query) <= 512
+            or query.splitlines() != [query]
+            or type(ignore_case) is not bool
+        ):
+            raise ValueError(
+                "grep requires a single-line text query and a boolean ignore_case"
+            )
+        _text_bytes(query)
+        needle = query.casefold() if ignore_case else query
+        scan = _Scan()
+        matches = []
+        bytes_read = 0
+        output_budget = _TOOL_OUTPUT_BUDGET
+        for parts in self._matching_files(path, pattern, scan):
+            if bytes_read > MAX_SEARCH_BYTES - MAX_FILE_BYTES:
+                scan.truncated = True
+                break
+            try:
+                with self._directory(parts[:-1]) as directory:
+                    data, _ = _read_data(directory, parts[-1])
+                bytes_read += len(data)
+                content = _decode(data)
+            except (OSError, ValueError):
+                continue
+            relative = "/".join(parts)
+            for line_no, line in enumerate(content.splitlines(), start=1):
+                offset = (line.casefold() if ignore_case else line).find(needle)
+                if offset < 0:
+                    continue
+                start = max(0, min(offset - 120, len(line) - 400))
+                preview = line[start : start + 400]
+                if start + 400 < len(line):
+                    preview += "…"
+                if start:
+                    preview = "…" + preview
+                match = {"path": relative, "line": line_no, "text": preview}
+                output_budget -= len(json.dumps(match)) + 1
+                if len(matches) == limit or output_budget < 0:
+                    return {"matches": matches, "truncated": True}
+                matches.append(match)
+        return {"matches": matches, "truncated": scan.truncated}
 
     def _list_files(self, path: str = ".", limit: int = 100) -> dict:
         parts = [] if path == "." else _path_parts(path)
@@ -425,50 +715,386 @@ class WorkspaceTools:
             "partial_line": partial_line,
         }
 
-    def _edit_file(self, path: str, expected_digest: str, old: str, new: str) -> dict:
+    def _read_entry(
+        self, directory: int, name: str
+    ) -> tuple[Entry | None, tuple | None]:
+        try:
+            info = os.stat(name, dir_fd=directory, follow_symlinks=False)
+        except FileNotFoundError:
+            return None, None
+        if stat.S_ISDIR(info.st_mode):
+            return Entry(0, None), _file_state(info)
+        data, info = _read_data(directory, name)
+        _decode(data)
+        return Entry(info.st_mode & 0o777, data), _file_state(info)
+
+    def _validate_change(self, change: Change) -> tuple | None:
+        parts = _path_parts(change.path)
+        with self._directory(parts[:-1]) as directory:
+            entry, fingerprint = self._read_entry(directory, parts[-1])
+            if entry != change.before:
+                raise ValueError(
+                    f"workspace path changed since checkpoint: {change.path}"
+                )
+            if entry is not None and entry.data is None:
+                with self._directory(parts) as child, os.scandir(child) as contents:
+                    if next(contents, None) is not None:
+                        raise ValueError(
+                            f"workspace directory is not empty: {change.path}"
+                        )
+        return fingerprint
+
+    def _replace_entry(self, change: Change, fingerprint: tuple | None) -> None:
+        parts = _path_parts(change.path)
+        name = parts[-1]
+        with self._directory(parts[:-1]) as directory:
+            try:
+                current = _file_state(
+                    os.stat(name, dir_fd=directory, follow_symlinks=False)
+                )
+            except FileNotFoundError:
+                current = None
+            if current != fingerprint:
+                raise ValueError(
+                    f"workspace path changed during transaction: {change.path}"
+                )
+            target = change.after
+            if target is None:
+                if change.before is not None and change.before.data is None:
+                    os.rmdir(name, dir_fd=directory)
+                else:
+                    os.unlink(name, dir_fd=directory)
+            elif target.data is None:
+                os.mkdir(name, mode=0o755, dir_fd=directory)
+            else:
+                with _temporary_file(directory, target.data, target.mode) as temp:
+                    if fingerprint is None:
+                        os.link(
+                            temp,
+                            name,
+                            src_dir_fd=directory,
+                            dst_dir_fd=directory,
+                            follow_symlinks=False,
+                        )
+                    else:
+                        latest = os.stat(name, dir_fd=directory, follow_symlinks=False)
+                        if not _regular(latest) or _file_state(latest) != fingerprint:
+                            raise ValueError(
+                                f"workspace path changed during transaction: {change.path}"
+                            )
+                        os.replace(
+                            temp, name, src_dir_fd=directory, dst_dir_fd=directory
+                        )
+
+    def _apply_changes(self, changes: list[Change]) -> None:
+        fingerprints = [self._validate_change(change) for change in changes]
+        applied: list[Change] = []
+        try:
+            for change, fingerprint in zip(changes, fingerprints, strict=True):
+                self._replace_entry(change, fingerprint)
+                applied.append(change)
+        except (OSError, ValueError):
+            self._rollback(applied)
+            raise
+
+    def _rollback(self, applied: list[Change]) -> None:
+        try:
+            for change in reverse(applied):
+                self._replace_entry(change, self._validate_change(change))
+        except (OSError, ValueError) as exc:
+            raise ValueError(
+                f"workspace transaction was interrupted and could not restore {change.path}"
+            ) from exc
+
+    def _commit(self, changes: list[Change]) -> None:
+        with self._history.locked() as directory:
+            records = self._history.load(directory)
+            self._apply_changes(changes)
+            try:
+                self._history.save(directory, [*records, changes])
+            except (OSError, ValueError):
+                self._rollback(changes)
+                raise
+        self._edited_paths.update(item.path for item in changes)
+
+    def _changes(self) -> str:
+        try:
+            with self._lock, self._history.locked() as directory:
+                return cumulative_diff(self._history.load(directory), MAX_READ_BYTES)
+        except OSError as exc:
+            raise ValueError("workspace checkpoints are inaccessible") from exc
+
+    def _undo(self) -> str:
+        try:
+            with self._lock, self._history.locked() as directory:
+                records = self._history.load(directory)
+                if not records:
+                    return "No workspace changes to undo."
+                changes = reverse(records[-1])
+                self._apply_changes(changes)
+                try:
+                    self._history.save(directory, records[:-1])
+                except (OSError, ValueError):
+                    self._rollback(changes)
+                    raise
+                remaining = {item.path for record in records[:-1] for item in record}
+                self._edited_paths.difference_update(
+                    item.path for item in changes if item.path not in remaining
+                )
+        except OSError as exc:
+            raise ValueError(
+                "workspace undo could not access a checkpoint path"
+            ) from exc
+        paths = ", ".join(item.path for item in changes)
+        return f"Undid workspace change to {paths}."
+
+    def _current_file(self, path: str, expected_digest: str) -> Entry:
         parts = _path_parts(path)
         _check_digest(expected_digest)
+        with self._directory(parts[:-1]) as directory:
+            raw, info = _read_data(directory, parts[-1])
+            _decode(raw)
+        if sha256(raw).hexdigest() != expected_digest:
+            raise ValueError("workspace file digest is stale")
+        return Entry(info.st_mode & 0o777, raw)
+
+    def _plan_edit(self, path: str, expected_digest: str, old: str, new: str) -> Change:
         before, after = _text_bytes(old), _text_bytes(new)
         if not before or before == after:
             raise ValueError(
                 "edit requires nonempty old content and distinct replacement"
             )
-        with self._directory(parts[:-1]) as directory:
-            name = parts[-1]
-            original, info = _read_data(directory, name)
-            _decode(original)
-            if sha256(original).hexdigest() != expected_digest:
-                raise ValueError("workspace file digest is stale")
-            offset = original.find(before)
-            if offset < 0 or original.find(before, offset + 1) >= 0:
-                raise ValueError("old content must match exactly once")
-            result = original[:offset] + after + original[offset + len(before) :]
-            if len(result) > MAX_FILE_BYTES:
-                raise ValueError("updated workspace file exceeds 1 MiB")
-            with _temporary_file(directory, result, info.st_mode & 0o777) as temp:
-                latest = os.stat(name, dir_fd=directory, follow_symlinks=False)
-                if not _regular(latest) or _file_state(info) != _file_state(latest):
-                    raise ValueError("workspace file changed before the edit")
-                os.replace(temp, name, src_dir_fd=directory, dst_dir_fd=directory)
-        self._edited_paths.add(path)
-        return {"path": path, "digest": sha256(result).hexdigest()}
+        original = self._current_file(path, expected_digest)
+        assert original.data is not None
+        offset = original.data.find(before)
+        if offset < 0 or original.data.find(before, offset + 1) >= 0:
+            raise ValueError("old content must match exactly once")
+        result = original.data[:offset] + after + original.data[offset + len(before) :]
+        if len(result) > MAX_FILE_BYTES:
+            raise ValueError("updated workspace file exceeds 1 MiB")
+        return Change(path, original, Entry(original.mode, result))
+
+    def _edit_file(self, path: str, expected_digest: str, old: str, new: str) -> dict:
+        change = self._plan_edit(path, expected_digest, old, new)
+        self._commit([change])
+        assert change.after is not None and change.after.data is not None
+        return {"path": path, "digest": sha256(change.after.data).hexdigest()}
+
+    def _edit_files(self, edits: list[dict]) -> dict:
+        if not isinstance(edits, list) or not 1 <= len(edits) <= MAX_EDIT_FILES:
+            raise ValueError(f"edits must contain 1 to {MAX_EDIT_FILES} file edits")
+        changes = []
+        paths = set()
+        updated = []
+        for edit in edits:
+            if not isinstance(edit, dict) or edit.keys() != _EDIT_FIELDS.keys():
+                raise ValueError("invalid file edit fields")
+            change = self._plan_edit(**edit)
+            if change.path in paths:
+                raise ValueError("each path can only appear once in edit_files")
+            paths.add(change.path)
+            changes.append(change)
+            assert change.after is not None and change.after.data is not None
+            updated.append(
+                {"path": change.path, "digest": sha256(change.after.data).hexdigest()}
+            )
+        self._commit(changes)
+        return {"files": updated}
 
     def _create_file(self, path: str, content: str) -> dict:
-        parts = _path_parts(path)
         data = _text_bytes(content)
-        with (
-            self._directory(parts[:-1]) as directory,
-            _temporary_file(directory, data, 0o644) as temp,
-        ):
-            os.link(
-                temp,
-                parts[-1],
-                src_dir_fd=directory,
-                dst_dir_fd=directory,
-                follow_symlinks=False,
-            )
-        self._edited_paths.add(path)
+        self._commit([Change(path, None, Entry(0o644, data))])
         return {"path": path, "digest": sha256(data).hexdigest()}
+
+    def _move_file(self, path: str, destination: str, expected_digest: str) -> dict:
+        _path_parts(destination)
+        if path == destination:
+            raise ValueError("move requires a distinct destination")
+        original = self._current_file(path, expected_digest)
+        self._commit(
+            [Change(destination, None, original), Change(path, original, None)]
+        )
+        return {"path": destination, "previous_path": path, "digest": expected_digest}
+
+    def _delete_file(self, path: str, expected_digest: str) -> dict:
+        original = self._current_file(path, expected_digest)
+        self._commit([Change(path, original, None)])
+        return {"path": path}
+
+    def _mkdir(self, path: str) -> dict:
+        self._commit([Change(path, None, Entry(0, None))])
+        return {"path": path}
+
+    def _git_scope(self, path: str) -> list[str]:
+        if path != ".":
+            _path_parts(path)
+        scope = ["." if path == "." else f":(literal){path}"]
+        protected = _BLOCKED_NAMES | _IGNORED_DIRECTORIES | {".env.*", ".h2-*"}
+        for name in sorted(protected):
+            scope += [
+                f":(exclude,glob,icase)**/{name}",
+                f":(exclude,glob,icase)**/{name}/**",
+            ]
+        return scope
+
+    def _git_path(self, raw: bytes) -> str | None:
+        try:
+            path = raw.decode("utf-8")
+            parts = _path_parts(path)
+        except (UnicodeError, ValueError):
+            return None
+        if any(part.casefold() in _IGNORED_DIRECTORIES for part in parts):
+            return None
+        return path
+
+    def _git_status(self, path: str = ".") -> dict:
+        git = Git(self._workspace)
+        scope = self._git_scope(path)
+        prefix, _ = git.run("rev-parse", "--show-prefix")
+        prefix = prefix.removesuffix(b"\n")
+        raw, truncated = git.run(
+            "status",
+            "--porcelain=v1",
+            "-z",
+            "--no-renames",
+            "--untracked-files=all",
+            "--ignore-submodules=all",
+            "--",
+            *scope,
+        )
+        output = []
+        for record in raw.split(b"\0")[:-1]:
+            if not record[3:].startswith(prefix):
+                continue
+            relative = self._git_path(record[3 + len(prefix) :])
+            if relative is not None:
+                output.append(record[:3].decode("ascii") + relative)
+        return _text_output("\n".join(output), truncated)
+
+    def _git_blob(self, git: Git, mode: bytes, revision: bytes) -> Entry | None:
+        if mode == b"000000":
+            return None
+        if mode not in {b"100644", b"100755"}:
+            raise ValueError("unsupported Git file type")
+        data, truncated = git.run(
+            "cat-file", "blob", revision.decode("ascii"), limit=MAX_FILE_BYTES
+        )
+        if truncated or b"\0" in data:
+            raise ValueError("Git blob is large or binary")
+        _decode(data)
+        return Entry(int(mode[-3:], 8), data)
+
+    def _git_diff(self, path: str = ".", staged: bool = False) -> dict:
+        if type(staged) is not bool:
+            raise ValueError("staged must be a boolean")
+        git = Git(self._workspace)
+        raw, truncated = git.run(
+            "diff",
+            *(["--cached"] if staged else []),
+            "--raw",
+            "--no-abbrev",
+            "-z",
+            "--relative",
+            "--no-renames",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--ignore-submodules=all",
+            "--",
+            *self._git_scope(path),
+        )
+        output = bytearray()
+        entries = raw.split(b"\0")[:-1]
+        for index, (metadata, name) in enumerate(zip(entries[::2], entries[1::2])):
+            if index == 24:
+                truncated = True
+                break
+            relative = self._git_path(name)
+            if relative is None:
+                continue
+            old_mode, new_mode, old_id, new_id, _ = metadata[1:].split()
+            try:
+                before = self._git_blob(git, old_mode, old_id)
+                if staged:
+                    after = self._git_blob(git, new_mode, new_id)
+                else:
+                    parts = _path_parts(relative)
+                    try:
+                        with self._directory(parts[:-1]) as directory:
+                            after, _ = self._read_entry(directory, parts[-1])
+                    except FileNotFoundError:
+                        after = None
+                    if after is not None and after.data is None:
+                        after = None
+            except (OSError, ValueError):
+                diff = f"{relative}: diff unavailable for this path\n"
+            else:
+                diff = text_diff(relative, before, after)
+            data = diff.encode("utf-8")
+            if len(output) + len(data) > MAX_READ_BYTES:
+                output.extend(data[: MAX_READ_BYTES - len(output)])
+                truncated = True
+                break
+            output.extend(data)
+        return _text_output(output.decode("utf-8", errors="ignore"), truncated)
+
+    def _git_log(self, path: str = ".", limit: int = 10) -> dict:
+        _integer(limit, "limit", 1, 50)
+        git = Git(self._workspace)
+        scope = self._git_scope(path)
+        git.run("rev-parse", "--show-prefix")
+        raw, truncated = git.run(
+            "log",
+            "--no-show-signature",
+            "--format=%h %s",
+            f"-{limit}",
+            "--",
+            *scope,
+            optional=True,
+        )
+        return _text_output(raw.decode("utf-8", errors="replace"), truncated)
+
+    def _instructions(self, prompt: str) -> str:
+        parents: dict[tuple[str, ...], None] = {(): None}
+        references = {}
+        for index, match in enumerate(_REFERENCE.finditer(prompt[:32_000])):
+            if index == 24:
+                break
+            reference = next(group for group in match.groups() if group is not None)
+            try:
+                parts = _path_parts(reference.removeprefix("./").rstrip(".,:;!?"))
+            except ValueError:
+                continue
+            try:
+                with self._directory(parts[:-1]) as directory:
+                    info = os.stat(parts[-1], dir_fd=directory, follow_symlinks=False)
+                    is_dir = stat.S_ISDIR(info.st_mode)
+            except OSError:
+                is_dir = False
+            if not is_dir:
+                references["/".join(parts)] = None
+            for depth in range(1, len(parts) + int(is_dir)):
+                parents[tuple(parts[:depth])] = None
+        sections = []
+        remaining = MAX_READ_BYTES
+        files = {"/".join((*parts, "AGENTS.md")): None for parts in parents}
+        for path in files | references:
+            try:
+                data = self._read_file(path)
+            except (OSError, ValueError):
+                continue
+            content = data["content"]
+            if content.strip():
+                text = f"### {path}\n{content.rstrip()}\n"
+                encoded = text.encode("utf-8")
+                if len(encoded) > remaining or data["truncated"]:
+                    sections.append(
+                        encoded[:remaining].decode("utf-8", errors="ignore")
+                    )
+                    sections.append("[Workspace references truncated]")
+                    break
+                sections.append(text)
+                remaining -= len(encoded)
+        return "\n".join(sections)
 
     def _run_checks(self, cancelled: Event) -> dict:
         with self._lock:
@@ -477,13 +1103,22 @@ class WorkspaceTools:
             paths = []
             names = []
             if spec["rules"] and not cancelled.is_set():
-                paths = engine.changed_paths(
-                    self._workspace, include=self._edited_paths
-                )
+                edited_paths = set(self._edited_paths)
+                with self._history.locked() as directory:
+                    edited_paths.update(
+                        item.path
+                        for record in self._history.load(directory)
+                        for item in record
+                    )
+                paths = engine.changed_paths(self._workspace, include=edited_paths)
                 names = engine.plan(spec, paths, set(self._catalog))
             receipts = (
                 engine.run_checks(
-                    names, self._catalog, self._workspace, cancelled=cancelled
+                    names,
+                    self._catalog,
+                    self._workspace,
+                    cancelled=cancelled,
+                    include_output=self._files,
                 )
                 if names
                 else []

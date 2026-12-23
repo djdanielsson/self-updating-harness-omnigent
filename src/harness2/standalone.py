@@ -11,7 +11,6 @@ from uuid import uuid4
 from sqlalchemy.engine import URL, make_url
 
 from .config import load_catalog
-from .sessions import LocalSession
 from .store import Store
 
 
@@ -20,7 +19,7 @@ def add_commands(commands) -> None:
         "demo", help="Exercise the real loop offline with scripted replies"
     )
     run = commands.add_parser(
-        "run", help="Run a task directly against a Chat Completions model"
+        "run", help="Run a task directly against the configured model"
     )
     run.add_argument("prompt", help="Task to perform")
     run.add_argument(
@@ -39,6 +38,39 @@ def add_commands(commands) -> None:
 
 
 def _session_options(run):
+    run.add_argument(
+        "--shell",
+        action="store_true",
+        help="Offer per-command interactive Bash approval (requires --write)",
+    )
+    run.add_argument(
+        "--ask", action="store_true", help="Request approval for every file mutation"
+    )
+    run.add_argument(
+        "--image",
+        type=Path,
+        help="Attach a user-selected PNG or JPEG to the next prompt",
+    )
+    run.add_argument(
+        "--extensions", type=Path, help="Operator-owned JSON extension configuration"
+    )
+    run.add_argument(
+        "--subagents",
+        type=int,
+        choices=range(9),
+        default=0,
+        help="Read-only research tasks allowed per prompt",
+    )
+    run.add_argument(
+        "--learning-budget",
+        type=json.loads,
+        help="Patch count or JSON scope limits for a fresh session",
+    )
+    run.add_argument(
+        "--auto-rollback",
+        action="store_true",
+        help="Revert a new rule on repeated failure, keeping the task blocked",
+    )
     run.add_argument("--workspace", type=Path, default=Path.cwd())
     run.add_argument(
         "--project",
@@ -95,6 +127,8 @@ def bind_session(
     args: argparse.Namespace, store: Store, project: str, checks: list[str]
 ) -> dict:
     if args.resume is not None:
+        if args.learning_budget is not None:
+            raise ValueError("A resumed session retains its original learning budget")
         if args.clean or args.frozen or args.version is not None:
             raise ValueError(
                 "--resume keeps the original starting mode and frozen setting"
@@ -113,6 +147,7 @@ def bind_session(
         mode,
         args.version,
         args.frozen,
+        learning_budget=args.learning_budget,
     )
 
 
@@ -125,12 +160,20 @@ def describe_event(event: dict) -> str:
             f"{'PASS' if check['ok'] else 'FAIL'}  {check['name']}"
             for check in event["receipts"]
         )
+    if kind == "diagnostics":
+        return "\n".join(json.dumps(item["output"]) for item in event["items"])
+    if kind == "rollback":
+        return "Rolled back a failing proposed rule. Task still blocked."
     if kind == "repair":
         return "Retry after a failed check"
     return ""
 
 
 def workspace_settings(args: argparse.Namespace) -> tuple[Path, dict, str]:
+    if args.shell and not args.write:
+        raise ValueError(
+            "--shell requires --write. Shell commands have full runner account access."
+        )
     if not 1 <= args.max_turns <= 60:
         raise ValueError("provide a turn limit between 1 and 60")
     workspace = args.workspace.expanduser().resolve(strict=True)
@@ -157,10 +200,9 @@ def workspace_settings(args: argparse.Namespace) -> tuple[Path, dict, str]:
 
 
 async def run_task(args: argparse.Namespace, store: Store) -> bool:
+    from .coding import CodingTools, attach
     from .conversation import Conversation
     from .provider import ChatModel
-    from .runtime import run_agent
-    from .workspace import WorkspaceTools
 
     if not args.prompt.strip():
         raise ValueError("provide a task")
@@ -173,7 +215,7 @@ async def run_task(args: argparse.Namespace, store: Store) -> bool:
         base_url=args.base_url, model=args.model, api_key=os.getenv("H2_API_KEY")
     )
     grant = bind_session(args, store, project, sorted(catalog))
-    session = LocalSession(store, grant)
+    image = attach(args.image) if args.image else None
     if not args.json:
         print(
             f"Session {grant['session_id']}  |  {project}  |  {grant['version']}  |  {args.model}",
@@ -184,26 +226,18 @@ async def run_task(args: argparse.Namespace, store: Store) -> bool:
         if not args.json and (message := describe_event(event)):
             print(message, file=sys.stderr)
 
-    tools = WorkspaceTools(
-        workspace=workspace, catalog=catalog, session=session, allow_write=args.write
-    )
+    tools = CodingTools(args, store, grant, workspace, catalog)
     conversation = Conversation(store, grant)
-    if args.auto_compact and conversation.needs_compaction(grant["spec"]):
+    if args.auto_compact and conversation.needs_compaction(
+        grant["spec"], tools.journal, model
+    ):
         if not args.json:
             print("Compressing earlier conversation", file=sys.stderr)
         await conversation.compact(model)
-    result = await run_agent(
-        history=conversation.history,
-        summary=conversation.summary,
-        model=model,
-        tools=tools,
-        prompt=args.prompt,
-        max_turns=args.max_turns,
-        on_event=report,
-    )
-    if result["status"] == "completed":
-        conversation.append(args.prompt, result["text"])
-    final = session.inspect()
+    result = await tools.run(model, conversation, args.prompt, report, image=image)
+    final = await tools.snapshot()
+    if tools.journal.data["usage"]:
+        result["usage"] = tools.journal.data["usage"]
     if args.json:
         print(
             json.dumps(

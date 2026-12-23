@@ -1,8 +1,8 @@
 # Harness² for Omnigent
 
-Harness² runs its own model and tool loop. Run `h2` to open a full-screen terminal chat, use `h2 run` for one task, or select `harness2` as an Omnigent agent's executor. It calls an OpenAI-compatible Chat Completions endpoint directly. No other coding agent, MCP server or controller is required for standalone use.
+Harness² runs its own model and tool loop. Run `h2` to open a full-screen terminal chat, use `h2 run` for one task, or select `harness2` as an Omnigent agent's executor. It supports OpenAI Chat Completions, Responses, Anthropic Messages and Ollama. See [inference providers](docs/providers.md) for credentials, reasoning, usage, pricing and context settings. No other coding agent, MCP server or controller is required for standalone use.
 
-The model can change its private draft while it works. It can add checks for changed paths, write project guidance, change how much conversation it keeps and request a planning step. Harness² validates each change, applies it on the next model request and checks the workspace before accepting completion. You decide what to save and which version future sessions inherit.
+The model can change its private draft while it works. It can add checks for changed paths, write project guidance, change how much conversation it keeps and request a planning step. It can also add [skills, workflows and hooks](docs/learning.md) built from approved checks and guidance. Harness² validates each change, applies it on the next model request and checks the workspace before accepting completion. You decide what to save and which version future sessions inherit.
 
 ## Open the terminal
 
@@ -19,7 +19,7 @@ Type `/demo` and press Enter to try the terminal offline. You can also run `h2 d
 
 ## Run with a model
 
-Choose a model that supports function calling. This example assumes a local Ollama server with `qwen3:8b` already installed. Substitute your provider's API root and model ID. Use HTTPS outside loopback and set `H2_API_KEY` through your environment if the endpoint needs a bearer token. Harness² appends `/chat/completions` to the base URL.
+Choose a model that supports function calling. This example assumes a local Ollama server with `qwen3:8b` already installed. Substitute your provider's API root and model ID. Use HTTPS outside loopback and set `H2_API_KEY` through your environment if the endpoint needs a bearer token. The default Chat Completions provider appends `/chat/completions` to the base URL.
 
 ```sh
 export H2_BASE_URL=http://127.0.0.1:11434/v1
@@ -28,6 +28,14 @@ h2 --project myapp --session first
 ```
 
 Try typing “Read README.md. Use propose_patch to add a short project testing guideline to policy.guidance. Summarize it.” Then ask a follow-up or enter `/diff`. An asterisk beside the starting version means your draft differs from it. Streamed text is a preview until the checks finish. Use `h2 tui --no-stream` for providers without streaming.
+
+For interactive coding, start in a disposable checkout with a configured model.
+
+```sh
+h2 --project myapp --write --ask --shell --subagents 2 --auto-compact
+```
+
+Try “Review @README.md and find the test suite. Ask before running it.” Type `allow` to approve an action once or press Enter to deny. The shell has your runner account's permissions. Leave out `--shell` to disable it. Use [the coding guide](docs/coding.md) for permission details, recovery, MCP servers, custom commands, search and language servers.
 
 ### Inside the terminal
 
@@ -46,11 +54,17 @@ Type `/` to open the command list. The arrow keys select a command and Tab compl
 | `/summary`, `/older` | Read the summary or load the preceding 30 turns |
 | `/clear` | Delete this session’s stored messages and summary while keeping its harness |
 | `/model ID` | Switch models at the configured endpoint |
+| `/rename TITLE`, `/fork [ID]` | Rename this conversation or copy the chat and harness to a separate session |
+| `/tools`, `/recover`, `/retry` | Review the last task, continue unfinished work or submit its prompt again |
+| `/changes`, `/undo` | Review file-tool changes or reverse one file transaction |
+| `/context`, `/image PATH` | Inspect usage or attach a PNG or JPEG to the next message |
+| `/queue TASK`, `/steer MESSAGE` | Schedule a follow-up or correct the active task |
+| `/harness help` | Manage versions, evaluate, import, export, freeze and roll back |
 | `/help`, `/quit` | Show shortcuts or leave the terminal |
 
 ### Pick up where you left off
 
-Completed prompts and final answers are saved automatically in the [local state database](docs/storage.md#standalone-conversations). Start a second conversation with Ctrl+N, then press Ctrl+R and search for a word from the first prompt. You can quit and resume directly from the shell with `h2 --project myapp --resume first`. Use `h2 sessions myapp` to list saved conversations. Empty sessions stay out of the picker. Earlier releases saved only harness drafts, which you can still open by ID.
+Completed prompts and final answers are saved automatically in the [local state database](docs/storage.md#standalone-conversations). Start a second conversation with Ctrl+N, then press Ctrl+R and search for a word from the first prompt. You can quit and resume directly from the shell with `h2 --project myapp --resume first`. Use `h2 sessions myapp` to list saved conversations. The picker also includes unfinished first tasks. Use `/recover` to continue the latest unfinished task. Earlier releases saved only harness drafts, which you can still open by ID.
 
 Switching sessions keeps the same checkout. Use separate worktrees for independent file changes. Launch with `h2 --project myapp --write` to enable editing or `h2 --project myapp --clean --frozen` for a fixed baseline.
 
@@ -66,7 +80,7 @@ Use `h2 run` when you want the result printed to your shell. For example, `h2 ru
 
 Run from the desired checkout or pass `--workspace PATH`. Use a fresh session name each time or omit `--session` to generate one. If the model skips a proposal, the harness diff is empty. Use `h2 run --project myapp --resume first '…'` to continue the same conversation and draft across CLI and TUI runs.
 
-- File tools list and read by default. Add `--write` to create files or edit text after a digest check. Review changes with Git.
+- [File tools](docs/files.md) read, search and inspect Git by default. Add `--write` to enable file mutations. Use `--ask` for approval on every mutation.
 - To authorize checks, pass `--catalog /trusted/checks.json`. The model chooses from these IDs. The catalog maps IDs to commands and must stay outside writable workspaces. Reuse it when loading rules that require those checks.
 - A failing required check triggers at most one repair attempt, according to its rule. A failed or unverifiable completion exits nonzero. Use `--json` for structured output and `--max-turns` to adjust the default 12 model requests.
 - Use a disposable, isolated checkout for untrusted work. File tools send requested contents to the provider. Keep secrets outside the checkout. Approved programs may execute project code even with file editing disabled.
@@ -96,7 +110,7 @@ Clean mode leaves the checkout untouched when starting the session. Use separate
 ## Omnigent and testing
 
 - [Install the Omnigent harness and run the sample agent](docs/omnigent.md)
-- [Deploy a persistent controller for Podman Compose or K3s](docs/deployment.md)
+- [Deploy a persistent controller and use h2-provision with Podman or K3s](docs/deployment.md)
 - [Review storage, versioning and scoped runner access](docs/storage.md)
 - [Define checks and adaptive policy](docs/rules.md)
 - [Optional MCP compatibility for other agents](docs/companion.md)

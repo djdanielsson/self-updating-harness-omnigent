@@ -252,3 +252,64 @@ class TerminalTests(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(app.query(".success"))
             self.assertEqual(self.store.versions("app"), [])
             self.assertEqual(app.snapshot["spec"], baseline())
+
+    async def test_approve_undo_fork_and_freeze(self):
+        app = self.app
+        app.args.write = True
+        app.args.ask = True
+        model = AsyncMock(
+            side_effect=[
+                _tool("create_file", path="ok.txt", content="done"),
+                {"content": "done"},
+            ]
+        )
+        with patch("harness2.tui.ChatModel", return_value=model):
+            async with app.run_test() as pilot:
+                await self.send(pilot, "/new --session editing")
+                app.enter_text("write a file")
+                await pilot.press("enter")
+                async with asyncio.timeout(5):
+                    while not app.approval:
+                        await pilot.pause(0.02)
+                await self.send(pilot, "allow")
+                self.assertTrue((app.workspace / "ok.txt").is_file())
+                await self.send(pilot, "/changes")
+                await self.send(pilot, "/undo")
+                self.assertFalse((app.workspace / "ok.txt").exists())
+                await self.send(pilot, "/rename Exploration")
+                self.assertEqual(self.store.chats("app")[0]["title"], "Exploration")
+                await self.send(pilot, "/fork branch")
+                self.assertEqual(app.snapshot["session_id"], "branch")
+                self.assertEqual(app.conversation.count, 1)
+                await self.send(pilot, "/harness freeze locked")
+                self.assertTrue(app.snapshot["frozen"])
+                self.assertEqual(app.conversation.count, 1)
+                self.assertFalse(self.store.show("editing")["frozen"])
+
+    async def test_followup_queue_and_retry(self):
+        app = self.app
+        ready = asyncio.Event()
+        release = asyncio.Event()
+
+        async def respond(*args):
+            ready.set()
+            await release.wait()
+            return {"content": "OK"}
+
+        with patch("harness2.tui.ChatModel", return_value=respond):
+            async with app.run_test() as pilot:
+                app.enter_text("one")
+                await pilot.press("enter")
+                await asyncio.wait_for(ready.wait(), timeout=3)
+                app.enter_text("/queue two")
+                await pilot.press("enter")
+                self.assertEqual(app.queue, ["two"])
+                release.set()
+                async with asyncio.timeout(5):
+                    while app.job:
+                        await pilot.pause(0.02)
+                self.assertEqual(app.conversation.count, 2)
+                await self.send(pilot, "/retry")
+                self.assertEqual(
+                    [t["prompt"] for t in app.conversation.turns], ["one", "two", "two"]
+                )

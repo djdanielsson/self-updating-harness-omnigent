@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "harness2-omnigent"
-version = "0.4.0"
+version = "0.5.0"
 description = "Self-updating coding harness for standalone use and Omnigent"
 readme = "README.md"
 requires-python = ">=3.11"
@@ -20,6 +20,7 @@ controller = [
 ]
 
 [project.scripts]
+h2-provision = "harness2.provision:main"
 h2 = "harness2.cli:main"
 h2-mcp = "harness2.cli:companion_main"
 

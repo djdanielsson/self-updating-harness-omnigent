@@ -8,6 +8,7 @@ import re
 from datetime import datetime
 from pathlib import Path
 from time import monotonic
+from uuid import uuid4
 
 from rich.syntax import Syntax
 from rich.text import Text
@@ -19,14 +20,14 @@ from textual.containers import Horizontal, VerticalScroll
 from textual.widgets import Markdown, Static, TextArea
 
 from .cli import draft_diff
+from .coding import CodingTools, attach
 from .conversation import Conversation
 from .demo import demonstrate
+from .management import manage
 from .provider import ChatModel, ProviderError
-from .runtime import run_agent
 from .sessions import LocalSession
 from .standalone import bind_session, workspace_settings
 from .store import Store
-from .workspace import WorkspaceTools
 
 _COMMANDS = {
     "/help": "List commands and shortcuts",
@@ -46,6 +47,18 @@ _COMMANDS = {
     "/model": "[ID]   Show or switch the model at this endpoint",
     "/clear": "Erase this saved conversation and keep its harness",
     "/demo": "Run the offline example in a temporary checkout",
+    "/changes": "Review file changes made by file tools",
+    "/undo": "Undo the last file transaction",
+    "/fork": "[ID]   Branch this chat and harness",
+    "/rename": "TITLE   Rename the conversation",
+    "/retry": "Run the latest prompt again",
+    "/recover": "Continue an interrupted task from its tool results",
+    "/context": "Inspect history, recent model usage and cost",
+    "/tools": "List the last task's tool calls and outcomes",
+    "/harness": "Manage versions, learning and evaluation. Try /harness help",
+    "/image": "PATH   Attach a PNG or JPEG to your next request",
+    "/queue": "TASK   Queue a follow-up during an active request",
+    "/steer": "MESSAGE   Redirect work at the next model or tool boundary",
     "/quit": "Close Harness²",
 }
 _CONTROL = re.compile(r"[\x00-\x08\x0b-\x1f\x7f-\x9f]")
@@ -143,20 +156,24 @@ class HarnessApp(App):
         self.job: asyncio.Task | None = None
         self.preview: Static | None = None
         self.partial = ""
-        self.tool_row: Static | None = None
         self.activity = ""
         self.started = 0.0
+        self.queue = []
+        self.corrections = []
+        self.approval = None
+        self.tool_rows = {}
         self._bind(args)
+        self.attachment = attach(args.image) if args.image else None
 
-    def _bind(self, options: argparse.Namespace) -> None:
-        grant = bind_session(options, self.store, self.project, sorted(self.catalog))
-        session = LocalSession(self.store, grant)
-        tools = WorkspaceTools(
-            workspace=self.workspace,
-            catalog=self.catalog,
-            session=session,
-            allow_write=self.args.write,
+    def _bind(self, options: argparse.Namespace, grant=None) -> None:
+        grant = grant or bind_session(
+            options, self.store, self.project, sorted(self.catalog)
         )
+        session = LocalSession(self.store, grant)
+        tools = CodingTools(
+            self.args, self.store, grant, self.workspace, self.catalog, self.approve
+        )
+        self.attachment = None
         snapshot = session.inspect()
         head = self.store.head(self.project)
         conversation = Conversation(self.store, grant)
@@ -219,6 +236,11 @@ class HarnessApp(App):
 
     def restore_chat(self) -> None:
         self.session_label()
+        if self.tools.journal.interrupted:
+            self.line(
+                "Unfinished task  ·  /tools to inspect  ·  /recover to continue",
+                "warning",
+            )
         c = self.conversation
         self.earliest = c.turns[0]["seq"] if c.turns else 1
         if self.earliest > 1:
@@ -271,6 +293,10 @@ class HarnessApp(App):
         if s["frozen"]:
             pin += " · frozen"
         access = "write" if self.args.write else "read only"
+        if self.args.shell:
+            access += " + shell"
+        if self.attachment:
+            access += " · image"
         self.query_one("#pin", Static).update(_plain(f"{pin}  ·  {access}"))
         self.query_one("#model", Static).update(
             _plain(self.model_id or "No model configured")
@@ -280,8 +306,10 @@ class HarnessApp(App):
     def _hints(self) -> None:
         if self.picker is not None:
             hint = "↑ ↓ select   Enter resume   Esc back"
+        elif self.approval is not None:
+            hint = "allow + Enter or Enter to deny"
         elif self.job:
-            hint = "Esc cancel"
+            hint = "/steer   Enter queue   Esc stop"
         elif self.size.width < 66:
             hint = "/ help"
         else:
@@ -403,7 +431,7 @@ class HarnessApp(App):
             self.submit()
 
     def open_picker(self) -> None:
-        sessions = self.store.chats(self.project)
+        sessions = self.tools.journal.picker(self.project)
         if not sessions:
             self.line("No saved conversations for this project yet.")
             return
@@ -444,7 +472,28 @@ class HarnessApp(App):
 
     def submit(self) -> None:
         prompt = self.editor.text.strip()
+        if self.approval is not None:
+            if not self.approval.done():
+                self.approval.set_result(prompt == "allow")
+            self.enter_text("")
+            return
         if self.job:
+            if (
+                prompt.startswith("/steer ")
+                and len(prompt.encode())
+                + sum(len(c.encode()) + 1 for c in self.corrections)
+                <= 8192
+            ):
+                self.corrections.append(prompt[7:])
+                self.line("Steering  ·  " + prompt[7:], "warning")
+            elif prompt and (
+                not prompt.startswith("/") or prompt.startswith("/queue ")
+            ):
+                self.queue.append(prompt.removeprefix("/queue "))
+                self.line(f"Queued follow-up {len(self.queue)}", "note")
+            else:
+                return
+            self.enter_text("")
             return
         if self.picker is not None:
             if not self.choices:
@@ -462,16 +511,64 @@ class HarnessApp(App):
         self.chat.anchor()
         self.started = monotonic()
         self.activity = "Working"
-        self.job = asyncio.create_task(self._handle(prompt))
+        self.job = asyncio.create_task(self._drain(prompt))
         self.job.add_done_callback(self.finished)
         self._hints()
+
+    async def approve(self, name, args):
+        previous = self.editor.text
+        self.enter_text("")
+        self.activity = "Awaiting approval"
+        self.approval = asyncio.get_running_loop().create_future()
+        self.line(
+            f"Allow {name} once?\n"
+            + json.dumps(args, ensure_ascii=True)
+            + "\nType allow to approve. Enter denies.",
+            "warning message",
+        )
+        self.chat.anchor()
+        self._hints()
+        try:
+            return await self.approval
+        finally:
+            self.approval = None
+            self.enter_text(previous)
+            self._hints()
+
+    async def _drain(self, prompt):
+        await self._handle(prompt)
+        while (
+            self.queue and not self.tools.journal.interrupted and not self.corrections
+        ):
+            task = self.queue.pop(0)
+            self.prompts.append(task)
+            self.position = len(self.prompts)
+            await self.run_prompt(task)
+
+    def steering(self):
+        if not self.corrections:
+            return None
+        message = "\n".join(self.corrections)
+        self.corrections.clear()
+        return message
+
+    async def branch(self, name, *, frozen=False):
+        grant = self.store.fork_chat(self.snapshot["session_id"], name, frozen=frozen)
+        self._bind(self.args, grant)
+        await self.chat.remove_children()
+        self.restore_chat()
 
     def finished(self, task: asyncio.Task) -> None:
         self.job = None
         if not self.is_running:
             return
         self.drop_preview()
-        self.tool_row = None
+        if self.queue or self.corrections:
+            pending = [*self.corrections, *self.queue, self.editor.text]
+            self.enter_text("\n".join(filter(None, pending)))
+            self.queue.clear()
+            self.corrections.clear()
+        self.tool_rows.clear()
         self.query_one("#activity", Static).update("")
         if task.cancelled():
             self.line(
@@ -499,33 +596,37 @@ class HarnessApp(App):
             name, _, value = prompt.partition(" ")
             await self.command(name, value.strip())
             return
+        await self.run_prompt(prompt)
+
+    async def run_prompt(self, prompt, *, recover=False):
         if not self.model_id or not self.args.base_url:
             self.line(
                 "Set H2_BASE_URL and H2_MODEL before launch, or try /demo. ↑ recalls your prompt.",
                 "warning message",
             )
             return
+        model = self.make_model(self.model_id)
         if self.args.auto_compact and self.conversation.needs_compaction(
-            self.snapshot["spec"]
+            self.snapshot["spec"], self.tools.journal, model
         ):
             await self.compact("")
-        model = self.make_model(self.model_id)
         self.line(prompt, "message user")
         try:
-            result = await run_agent(
-                model=model,
-                tools=self.tools,
-                prompt=prompt,
-                history=self.history,
-                summary=self.conversation.summary,
-                max_turns=self.args.max_turns,
-                on_event=self.report,
+            self.tools.model_id = self.model_id
+            image, self.attachment = self.attachment, None
+            result = await self.tools.run(
+                model,
+                self.conversation,
+                prompt,
+                self.report,
+                steering=self.steering,
+                recover=recover,
+                image=image,
             )
         finally:
             self.snapshot = await self.tools.snapshot()
         self.drop_preview()
         if result["status"] == "completed":
-            self.conversation.append(prompt, result["text"])
             await self.chat.mount(Markdown(_plain(result["text"]), open_links=False))
         else:
             self.line("Blocked · " + result["text"], "error message")
@@ -571,7 +672,9 @@ class HarnessApp(App):
             self.drop_preview()
             self.activity = event["name"]
             label = event["name"] + "  " + event.get("path", "")
-            self.tool_row = self.line("· " + label, "tool")
+            self.tool_rows.setdefault((event["name"], event.get("path")), []).append(
+                self.line("· " + label, "tool")
+            )
         elif kind == "tool_result":
             ok = event["ok"]
             label = event.get("summary") or event["name"]
@@ -581,14 +684,24 @@ class HarnessApp(App):
                 label += "  ·  " + error
             if ok and event["name"] in {"propose_patch", "revert"}:
                 label += "  ·  /diff to review"
-            row = self.tool_row or self.line("", "tool")
+            pending_rows = self.tool_rows.get((event["name"], event.get("path")), [])
+            row = pending_rows.pop(0) if pending_rows else self.line("", "tool")
             row.update(
                 Text(
                     _plain(("✓ " if ok else "× ") + label),
                     style=_MUTED if ok else "#ff928c",
                 )
             )
-            self.tool_row = None
+        elif kind == "steering":
+            self.drop_preview()
+        elif kind == "diagnostics":
+            for item in event["items"]:
+                self.line(item["output"][-4096:], "note")
+        elif kind == "rollback":
+            self.line(
+                "Reverted failing harness patch. Completion remains blocked.",
+                "warning message",
+            )
         elif kind == "planning":
             self.drop_preview()
             self.line("Plan  " + event["text"])
@@ -618,12 +731,88 @@ class HarnessApp(App):
             "/model",
             "/compact",
             "/compress",
+            "/rename",
+            "/image",
+            "/harness",
+            "/fork",
         }:
             raise ValueError(f"{name} takes no arguments.")
         s = self.snapshot
         match name:
             case "/quit":
                 self.exit()
+            case "/queue" | "/steer":
+                raise ValueError("Use /queue TASK or /steer MESSAGE during a task.")
+            case "/harness":
+                await manage(self, value)
+            case "/undo":
+                self.line(await self.tools.files.undo())
+            case "/changes":
+                diff = await self.tools.files.changes()
+                if diff:
+                    self.chat.mount(
+                        Static(
+                            Syntax(
+                                _plain(diff),
+                                "diff",
+                                word_wrap=True,
+                                background_color="default",
+                            ),
+                            classes="message",
+                        )
+                    )
+                else:
+                    self.line("No tracked changes.")
+            case "/fork":
+                await self.branch(value or uuid4().hex)
+            case "/rename":
+                self.store.rename_chat(
+                    s["session_id"], self.conversation.generation, value
+                )
+                self.line("Renamed conversation to " + value)
+            case "/context":
+                usage = self.tools.journal.data.get("usage", {})
+                window = (
+                    getattr(self.make_model(self.model_id), "context_window", None)
+                    if self.model_id and self.args.base_url
+                    else None
+                )
+                info = {
+                    "history_messages": len(
+                        self.tools.journal.context(
+                            self.conversation.turns, self.conversation.through
+                        )
+                    ),
+                    "window_tokens": window or "unspecified",
+                    "summarized_turns": self.conversation.through,
+                    "last_task": usage,
+                    "failed_checks": self.tools.journal.data.get("failures", {}),
+                }
+                self.line(json.dumps(info, indent=2, default=str))
+            case "/image":
+                self.attachment = attach(value) if value else None
+                self.line(
+                    "Image attached for next prompt."
+                    if value
+                    else "Attachment cleared."
+                )
+            case "/tools":
+                records = self.tools.journal.data.get("tools", [])
+                self.line(
+                    "\n".join(
+                        r["call"]["function"]["name"]
+                        + "  "
+                        + (r["result"] or "Outcome unknown")[:512]
+                        for r in records
+                    )
+                    or "No tool calls yet."
+                )
+            case "/retry" | "/recover":
+                j = self.tools.journal
+                prompt = j.data.get("prompt")
+                if not prompt or (name == "/recover" and not j.interrupted):
+                    raise ValueError("No matching task to continue.")
+                await self.run_prompt(prompt, recover=name == "/recover")
             case "/help":
                 self.line(
                     "\n".join(f"{cmd:12}{desc}" for cmd, desc in _COMMANDS.items())
@@ -640,6 +829,7 @@ class HarnessApp(App):
             case "/older":
                 await self.older()
             case "/clear":
+                self.tools.journal.clear()
                 self.conversation.clear()
                 self.earliest = 1
                 self.prompts.clear()
@@ -673,7 +863,7 @@ class HarnessApp(App):
                 self.line(
                     f"{self.project}  ·  {s['session_id']}\n"
                     f"{self.conversation.count} turns  ·  {self.conversation.through} summarized\n"
-                    f"{s['mode']}  ·  {s['version']}  ·  {s['accepted_patches']}/2 patches\n"
+                    f"{s['mode']}  ·  {s['version']}  ·  {s['accepted_patches']}/{s.get('learning_budget', {}).get('total', 2)} patches\n"
                     + json.dumps(s["spec"], ensure_ascii=False, indent=2)
                 )
             case "/diff":
@@ -725,6 +915,7 @@ class HarnessApp(App):
                 options.resume = value if name == "/resume" else None
                 if options.resume:
                     options.frozen = False
+                    options.learning_budget = None
                 if name == "/new" and value.startswith("--session "):
                     options.session = value.removeprefix("--session ").strip()
                     options.version = None
