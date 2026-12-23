@@ -313,3 +313,58 @@ class TerminalTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(
                     [t["prompt"] for t in app.conversation.turns], ["one", "two", "two"]
                 )
+
+    async def test_model_picker_chooses_model_then_thinking_level(self):
+        app = self.app
+        with patch(
+            "harness2.tui.list_models",
+            new=AsyncMock(return_value=["beta", "alpha"]),
+        ):
+            async with app.run_test() as pilot:
+                await self.send(pilot, "/model")
+                self.assertEqual(app.selector.kind, "model")
+                self.assertEqual(app.choices, ["fixture", "beta", "alpha"])
+                await pilot.press("b")
+                self.assertEqual(app.choices, ["beta"])
+                await pilot.press("enter")
+                self.assertEqual(app.selector.kind, "thinking")
+                self.assertEqual(app.choices[0], "default")
+                await pilot.press("down", "enter")
+                await pilot.pause()
+                self.assertEqual(app.model_id, "beta")
+                self.assertEqual(app.reasoning_effort, "none")
+                self.assertEqual(
+                    self.store.model_settings(app.snapshot["session_id"]),
+                    {"model": "beta", "reasoning_effort": "none"},
+                )
+
+    async def test_model_switch_validates_levels_and_allowlist(self):
+        app = self.app
+        async with app.run_test() as pilot:
+            await self.send(pilot, "/model fixture high")
+            self.assertEqual(app.reasoning_effort, "high")
+            await self.send(pilot, "/model fixture max")
+            self.assertTrue(app.query(".error"))
+            self.assertEqual(app.model_id, "fixture")
+            self.assertEqual(app.reasoning_effort, "high")
+            with patch.dict(os.environ, {"H2_ALLOWED_MODELS": "approved"}):
+                await self.send(pilot, "/model other")
+            self.assertTrue(app.query(".error"))
+            self.assertEqual(app.model_id, "fixture")
+            await self.send(pilot, "/model fixture")
+            self.assertIsNone(app.reasoning_effort)
+
+    async def test_model_settings_survive_fork_and_restart(self):
+        app = self.app
+        async with app.run_test() as pilot:
+            await self.send(pilot, "/model fixture low")
+            await self.send(pilot, "/fork branch")
+            self.assertEqual(app.snapshot["session_id"], "branch")
+            self.assertEqual(app.model_id, "fixture")
+            self.assertEqual(app.reasoning_effort, "low")
+        app.args.session = None
+        app.args.resume = "first"
+        restarted = HarnessApp(app.args, self.store)
+        async with restarted.run_test():
+            self.assertEqual(restarted.model_id, "fixture")
+            self.assertEqual(restarted.reasoning_effort, "low")

@@ -236,6 +236,32 @@ class StoreCases:
             [event["name"] for event in events], [winners[0]["name"], "baseline"]
         )
 
+    def test_model_settings_roundtrip_and_fork(self):
+        source = self.launch("settings")
+        session = source["session_id"]
+        self.assertIsNone(self.store.model_settings(session))
+        self.store.set_model_settings(session, "model-a", "high")
+        self.assertEqual(
+            self.store.model_settings(session),
+            {"model": "model-a", "reasoning_effort": "high"},
+        )
+        self.store.set_model_settings(session, "model-b")
+        self.assertEqual(
+            self.store.model_settings(session),
+            {"model": "model-b", "reasoning_effort": None},
+        )
+        for model, effort in (("", None), ("m" * 257, None), ("ok", "e" * 17)):
+            with self.subTest(model=model, effort=effort), self.assertRaises(ValueError):
+                self.store.set_model_settings(session, model, effort)
+        with self.assertRaises(NotFound):
+            self.store.set_model_settings(self.prefix + "-missing", "model-a")
+        branch = self.store.fork_chat(session, self.prefix + "-settings-branch")
+        self.assertEqual(
+            self.store.model_settings(branch["session_id"]),
+            {"model": "model-b", "reasoning_effort": None},
+        )
+        self.assertIsNone(self.store.model_settings(self.prefix + "-absent"))
+
 
 class SQLiteStoreTests(StoreCases, unittest.TestCase):
     def setUp(self):

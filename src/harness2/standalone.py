@@ -11,6 +11,7 @@ from uuid import uuid4
 from sqlalchemy.engine import URL, make_url
 
 from .config import load_catalog
+from .provider import REASONING_EFFORTS
 from .store import Store
 
 
@@ -78,6 +79,12 @@ def _session_options(run):
     )
     run.add_argument(
         "--model", default=os.getenv("H2_MODEL"), help="Model ID (or H2_MODEL)"
+    )
+    run.add_argument(
+        "--reasoning-effort",
+        choices=REASONING_EFFORTS,
+        default=os.getenv("H2_REASONING_EFFORT"),
+        help="Thinking level for the model (or H2_REASONING_EFFORT)",
     )
     run.add_argument(
         "--base-url",
@@ -212,7 +219,10 @@ async def run_task(args: argparse.Namespace, store: Store) -> bool:
         )
     workspace, catalog, project = workspace_settings(args)
     model = ChatModel(
-        base_url=args.base_url, model=args.model, api_key=os.getenv("H2_API_KEY")
+        base_url=args.base_url,
+        model=args.model,
+        api_key=os.getenv("H2_API_KEY"),
+        reasoning_effort=args.reasoning_effort,
     )
     grant = bind_session(args, store, project, sorted(catalog))
     image = attach(args.image) if args.image else None

@@ -138,6 +138,20 @@ _learning_budgets = Table(
     Column("usage", JSON, nullable=False),
 )
 
+_session_settings = Table(
+    "h2_session_settings",
+    _metadata,
+    Column(
+        "session_id",
+        String(_MAX_LABEL),
+        ForeignKey(_sessions.c.session_id),
+        primary_key=True,
+    ),
+    Column("model", String(256), nullable=False),
+    Column("reasoning_effort", String(16)),
+    Column("updated_at_ns", BigInteger, nullable=False),
+)
+
 _draft_events = Table(
     "h2_draft_events",
     _metadata,
@@ -599,6 +613,22 @@ class Store:
                         ).where(_chat_turns.c.session_id == session_id),
                     )
                 )
+            settings = (
+                connection.execute(
+                    select(_session_settings).where(
+                        _session_settings.c.session_id == session_id
+                    )
+                )
+                .mappings()
+                .first()
+            )
+            if settings is not None:
+                connection.execute(
+                    insert(_session_settings).values(
+                        dict(settings)
+                        | {"session_id": new_id, "updated_at_ns": time.time_ns()}
+                    )
+                )
             connection.execute(
                 insert(_draft_events).from_select(
                     [
@@ -759,6 +789,62 @@ class Store:
                 delete(_chat_turns).where(_chat_turns.c.session_id == session_id)
             )
             connection.execute(delete(_chats).where(_chats.c.session_id == session_id))
+
+    def model_settings(self, session_id: str) -> dict[str, Any] | None:
+        """Read the model and thinking level last selected for a session."""
+        session_id = _label(session_id, "session ID")
+        with self._engine.connect() as connection:
+            row = (
+                connection.execute(
+                    select(_session_settings).where(
+                        _session_settings.c.session_id == session_id
+                    )
+                )
+                .mappings()
+                .first()
+            )
+        if row is None:
+            return None
+        return {"model": row["model"], "reasoning_effort": row["reasoning_effort"]}
+
+    def set_model_settings(
+        self, session_id: str, model: str, reasoning_effort: str | None = None
+    ) -> None:
+        """Remember the model and thinking level for future turns and resumes."""
+        session_id = _label(session_id, "session ID")
+        if (
+            not isinstance(model, str)
+            or not model.strip()
+            or len(model) > 256
+            or not model.isprintable()
+        ):
+            raise ValueError("invalid model ID")
+        if reasoning_effort is not None and (
+            not isinstance(reasoning_effort, str)
+            or not reasoning_effort.isprintable()
+            or len(reasoning_effort) > 16
+        ):
+            raise ValueError("invalid thinking level")
+        values = {
+            "session_id": session_id,
+            "model": model,
+            "reasoning_effort": reasoning_effort,
+            "updated_at_ns": time.time_ns(),
+        }
+        with self._write() as connection:
+            _session(connection, session_id)
+            connection.execute(
+                self._insert(_session_settings)
+                .values(values)
+                .on_conflict_do_update(
+                    index_elements=[_session_settings.c.session_id],
+                    set_={
+                        key: value
+                        for key, value in values.items()
+                        if key != "session_id"
+                    },
+                )
+            )
 
     def chats(self, project: str) -> list[dict[str, Any]]:
         """List sessions in a project that have standalone chat activity."""

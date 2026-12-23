@@ -4,7 +4,7 @@ from unittest.mock import AsyncMock, call, patch
 
 import httpx
 
-from harness2.provider import ChatModel, ProviderError
+from harness2.provider import ChatModel, ProviderError, list_models
 
 TOOLS = [
     {
@@ -408,3 +408,50 @@ class ProvidersTest(unittest.IsolatedAsyncioTestCase):
                 self.assertRaisesRegex(ValueError, "Invalid inference header"),
             ):
                 self.model(headers=invalid)
+
+    async def test_list_models_reads_and_sanitizes_the_endpoint_catalog(self):
+        self.responses.append(
+            httpx.Response(
+                200,
+                json={
+                    "data": [
+                        {"id": "zeta"},
+                        {"id": "alpha"},
+                        {"id": "alpha"},
+                        {"id": ""},
+                        {"id": "a" * 257},
+                        {"missing": "id"},
+                        "not-an-object",
+                    ]
+                },
+            )
+        )
+        models = await list_models(
+            "http://127.0.0.1/v1", api_key="token", provider="chat"
+        )
+        self.assertEqual(models, ["alpha", "zeta"])
+        request = self.requests[0]
+        self.assertEqual(request.method, "GET")
+        self.assertEqual(request.url.path, "/v1/models")
+        self.assertEqual(request.headers["authorization"], "Bearer token")
+        self.assertEqual(request.headers["accept-encoding"], "identity")
+
+    async def test_list_models_uses_anthropic_headers_and_path(self):
+        self.responses.append(httpx.Response(200, json={"data": [{"id": "claude"}]}))
+        models = await list_models(
+            "https://gateway.example", api_key="token", provider="anthropic"
+        )
+        self.assertEqual(models, ["claude"])
+        request = self.requests[0]
+        self.assertEqual(request.url.path, "/v1/models")
+        self.assertEqual(request.headers["x-api-key"], "token")
+        self.assertNotIn("authorization", request.headers)
+        self.assertEqual(request.headers["anthropic-version"], "2023-06-01")
+
+    async def test_list_models_failures_are_sanitized(self):
+        self.responses.append(httpx.Response(500, content=b"private body"))
+        with self.assertRaisesRegex(ProviderError, "^Inference provider returned HTTP 500\\.$"):
+            await list_models("http://127.0.0.1/v1")
+        self.responses.append(httpx.Response(200, json={"models": []}))
+        with self.assertRaisesRegex(ProviderError, "^Inference provider returned an invalid response\\.$"):
+            await list_models("http://127.0.0.1/v1")

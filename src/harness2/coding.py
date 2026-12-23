@@ -153,6 +153,7 @@ class CodingTools:
         self.extensions = Extensions(args.extensions, workspace, approve)
         self.failed_hooks = set()
         self.model_id = args.model
+        self.reasoning_effort = getattr(args, "reasoning_effort", None)
         self.delegated = 0
 
     async def snapshot(self):
@@ -229,6 +230,7 @@ class CodingTools:
             base_url=self.args.base_url,
             model=self.model_id,
             api_key=os.getenv("H2_API_KEY"),
+            reasoning_effort=self.reasoning_effort,
         )
 
         async def record(event):

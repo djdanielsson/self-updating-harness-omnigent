@@ -11,6 +11,8 @@ Harness² uses the runner's model configuration in the CLI, terminal UI and Omni
 
 Ollama uses its OpenAI-compatible API. Tool calling, images and reasoning depend on the selected model and endpoint. All adapters support streamed text and the runtime's function call and result messages. Native Responses requests are stateless and replay encrypted reasoning with tool results when the provider supplies it. The Anthropic adapter replays thinking blocks with tool results during the active model session.
 
+In the terminal, `/model` lists the current model, `H2_MODEL`, `H2_ALLOWED_MODELS` and the IDs returned by `GET /models` on the configured endpoint. After you pick a model, the second list offers `default` plus the thinking levels that adapter supports: `minimal` is available on Chat Completions, Responses and Ollama, and `max` only on Anthropic. `H2_MODEL_EFFORTS` can hide levels a model rejects. `/model ID [THINKING]` switches directly, and `h2 run --reasoning-effort LEVEL` sets the initial level for one task.
+
 For image-capable models, pass a Chat Completions user content list with `text` and `image_url` blocks. The native adapters convert that list to the provider's image format.
 
 | Optional runner variable | Setting |
@@ -18,6 +20,8 @@ For image-capable models, pass a Chat Completions user content list with `text` 
 | `H2_CA_BUNDLE` | Path to a PEM file containing trusted CA certificates for the inference endpoint. |
 | `H2_HEADERS` | JSON object mapping gateway header names to string values. The configured API key takes precedence over a matching custom authentication header. |
 | `H2_REASONING_EFFORT` | `none`, `minimal`, `low`, `medium`, `high`, `xhigh`, or `max`. Use a value the model accepts. The Anthropic adapter uses adaptive thinking on Claude Opus and Sonnet 4.6 and newer, and extended-thinking budgets on earlier models. |
+| `H2_ALLOWED_MODELS` | Space-separated model IDs the runner may select. It filters models discovered from the endpoint; the current model and `H2_MODEL` stay allowed. Unset means no restriction. |
+| `H2_MODEL_EFFORTS` | JSON list of thinking levels for every model, or an object keyed by model ID with `"*"` as the fallback, for example `{"fast": ["low"], "*": ["medium", "high"]}`. Narrows the levels the `/model` picker offers. |
 | `H2_MAX_OUTPUT_TOKENS` | Output limit to request from the model. Anthropic defaults to 8,192 output tokens. |
 | `H2_CONTEXT_WINDOW` | Model context size in tokens. Set this to the limit your endpoint enforces. |
 | `H2_MAX_RETRIES` | Additional attempts for transient HTTP and transport errors, from zero to five. The default is two. |
