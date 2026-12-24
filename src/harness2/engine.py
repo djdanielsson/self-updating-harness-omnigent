@@ -26,7 +26,18 @@ MAX_STATUS_BYTES = 4 * 1024 * 1024
 CHECK_TIMEOUT = 30
 PLAN_TIMEOUT = 120
 MAX_COMPONENTS = 16
-HOOK_TOOLS = frozenset({"list_files", "read_file", "edit_file", "create_file"})
+HOOK_TOOLS = frozenset(
+    {
+        "list_files",
+        "read_file",
+        "edit_file",
+        "create_file",
+        "edit_files",
+        "move_file",
+        "delete_file",
+        "mkdir",
+    }
+)
 PATCH_ADDITIONS = {
     "add_rules": "rules",
     "add_skills": "skills",

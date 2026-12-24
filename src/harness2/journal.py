@@ -94,11 +94,13 @@ class Journal:
     def interrupted(self):
         return self.data.get("status") in {"running", "blocked"}
 
-    def start(self, prompt, seq, *, recover=False):
+    def start(self, prompt, seq, *, recover=False, workspace=None):
         old = self.data
         self.id = uuid4().hex
         self.data = {
             "prompt": prompt,
+            "workspace": workspace,
+            "pending_hooks": sorted(self.pending_hooks),
             "status": "running",
             "tools": [],
             "usage": {},
@@ -114,6 +116,18 @@ class Journal:
             )
         )
         return self.messages(self.data)
+
+    @property
+    def pending_hooks(self):
+        # Older journals only recorded failure counts. Conservatively recheck
+        # those IDs on recovery until explicit pending hook data is available.
+        return set(self.data.get("pending_hooks", self.data.get("failures", {})))
+
+    def save_hooks(self, names):
+        pending = sorted(names)
+        if pending != self.data.get("pending_hooks") and hasattr(self, "id"):
+            self.data["pending_hooks"] = pending
+            self._save()
 
     def _save(self, stmt=None):
         if stmt is None:
@@ -164,9 +178,7 @@ class Journal:
             lock_chat(db, self.sid, self.generation)
             stmt = update(_runs).where(self.row, _runs.c.id == self.id)
             if result["status"] == "completed":
-                seq = append_locked(
-                    db, self.sid, data["prompt"], result["text"]
-                )
+                seq = append_locked(db, self.sid, data["prompt"], result["text"])
                 stmt = stmt.where(_runs.c.seq == seq)
             if db.execute(stmt.values(data=data)).rowcount != 1:
                 raise Conflict("Conversation changed while finishing the task.")

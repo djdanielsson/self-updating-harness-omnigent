@@ -407,3 +407,72 @@ class OmnigentTest(unittest.IsolatedAsyncioTestCase):
                     else:
                         self.assertIn("error", outcome)
                         run.assert_not_awaited()
+
+    async def test_upstream_write_is_gated_by_the_matching_file_hook(self):
+        from omnigent.runtime.harnesses._scaffold import (
+            PolicyVerdictPayload,
+            TurnContext,
+        )
+
+        from harness2.sessions import MemorySession
+        from omnigent.community.harness.harness2.app import (
+            OmnigentTools,
+            OmnigentWorkspace,
+        )
+
+        ctx = TurnContext(
+            "response", asyncio.Queue(), asyncio.Event(), session_id="session"
+        )
+        ctx.evaluate_policy = AsyncMock(
+            return_value=PolicyVerdictPayload(action="POLICY_ACTION_ALLOW")
+        )
+        ctx.dispatch_tool = AsyncMock(return_value="{}")
+        session = MemorySession(["lint"])
+        session.propose(
+            {
+                "schema": 1,
+                "base": digest(baseline()),
+                "add_hooks": [
+                    {
+                        "id": "guard",
+                        "phase": "before",
+                        "tool": "edit_file",
+                        "actions": [{"check": "lint"}],
+                    }
+                ],
+            }
+        )
+        work = OmnigentWorkspace(
+            workspace=Path.cwd(),
+            catalog={"lint": ["approved-linter"]},
+            session=session,
+            files=False,
+        )
+        tools = OmnigentTools(
+            ctx,
+            "agent",
+            work,
+            [
+                {
+                    "type": "function",
+                    "name": "edit_file",
+                    "description": "edit",
+                    "parameters": {"type": "object"},
+                }
+            ],
+        )
+        with patch(
+            "omnigent.community.harness.harness2.app.cancellable",
+            new_callable=AsyncMock,
+            return_value=[{"name": "lint", "ok": False, "exit_code": 1}],
+        ):
+            result = await tools.call("edit_file", {"path": "src/a.py"})
+            self.assertIn("Before-hook", result["error"])
+            ctx.dispatch_tool.assert_not_awaited()
+            self.assertFalse((await tools.verify())[0]["ok"])
+        self.assertTrue(
+            any(
+                call.args[1] == "PHASE_TOOL_RESULT"
+                for call in ctx.evaluate_policy.await_args_list
+            )
+        )

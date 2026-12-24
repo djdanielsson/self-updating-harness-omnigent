@@ -240,3 +240,88 @@ class CodingTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse((self.work / "fail").exists())
         self.assertEqual(result["status"], "blocked")
         self.assertIn("Before-hook blocked", json.dumps(model.await_args.args[0]))
+
+    async def test_recovery_must_recheck_failed_after_hook(self):
+        self.approve.return_value = True
+        self.args.auto_rollback = False
+        await self.tools.call(
+            "propose_patch",
+            {
+                "patch": {
+                    "schema": 1,
+                    "base": self.grant["digest"],
+                    "add_hooks": [
+                        {
+                            "id": "guard",
+                            "tool": "create_file",
+                            "phase": "after",
+                            "actions": [{"check": "invoice.contract"}],
+                        }
+                    ],
+                }
+            },
+        )
+        model = AsyncMock(
+            side_effect=[
+                _tool("create_file", path="invoice.json", content="{}"),
+                {"content": "done"},
+                {"content": "done again"},
+            ]
+        )
+        result = await self.tools.run(model, self.chat, "write", self.report)
+        self.assertEqual(result["status"], "blocked")
+        self.bind(self.store.refresh("first"))
+        finish = AsyncMock(return_value={"content": "done"})
+        result = await self.tools.run(finish, self.chat, "", self.report, recover=True)
+        self.assertEqual(result["status"], "blocked")
+        self.assertEqual(self.chat.count, 0)
+        self.assertEqual(self.tools.journal.pending_hooks, {"invoice.contract"})
+        self.catalog["invoice.contract"] = [sys.executable, "-I", "-c", "pass"]
+        self.bind(self.store.refresh("first"))
+        result = await self.tools.run(finish, self.chat, "", self.report, recover=True)
+        self.assertEqual(result["status"], "completed")
+        self.assertFalse(self.tools.journal.pending_hooks)
+
+    def test_hook_paths_include_all_edits_and_move_targets(self):
+        from harness2.hooks import file_hooks
+
+        spec = {
+            "schema": 1,
+            "rules": [],
+            "hooks": [
+                {
+                    "id": "guard",
+                    "tool": "edit_file",
+                    "phase": "before",
+                    "when": {"changed_paths": ["src/**"]},
+                    "actions": [{"check": "invoice.contract"}],
+                },
+                {
+                    "id": "renamed",
+                    "tool": "move_file",
+                    "phase": "after",
+                    "when": {"changed_paths": ["src/**"]},
+                    "actions": [{"check": "invoice.contract"}],
+                },
+            ],
+        }
+        self.assertEqual(
+            file_hooks(
+                spec,
+                "edit_files",
+                {"edits": [{"path": "other.py"}, {"path": "src/file.py"}]},
+                self.catalog,
+                self.work,
+            ),
+            (["invoice.contract"], []),
+        )
+        self.assertEqual(
+            file_hooks(
+                spec,
+                "move_file",
+                {"path": "other.py", "destination": "src/file.py"},
+                self.catalog,
+                self.work,
+            ),
+            ([], ["invoice.contract"]),
+        )

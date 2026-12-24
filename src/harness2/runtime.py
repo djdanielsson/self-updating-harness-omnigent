@@ -373,6 +373,8 @@ async def _dispatch(
         result = {"error": _INVALID_ARGUMENTS}
         await emit(_tool_activity(result, activity, allowed))
         return result
+    if getattr(tools, "show_details", False) is True:
+        activity["call_id"] = call["id"]
     activity.update(_tool_path(name, arguments))
     await emit(dict(activity))
     try:
@@ -382,7 +384,10 @@ async def _dispatch(
         result = {"error": str(exc)[:320]}
     except Exception:  # noqa: BLE001 - keep provider and tool internals private
         result = {"error": _TOOL_FAILED}
-    await emit(_tool_activity(result, activity, allowed))
+    event = _tool_activity(result, activity, allowed)
+    if "call_id" in activity:
+        event["result"] = _tool_output(result)
+    await emit(event)
     if getattr(tools, "show_diagnostics", False) is True and isinstance(result, dict):
         items = [
             {"check": r["name"], "output": r["output"]}

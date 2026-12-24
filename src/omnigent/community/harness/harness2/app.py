@@ -23,6 +23,7 @@ from omnigent.server.schemas import (
 
 from harness2 import engine
 from harness2.config import load_catalog
+from harness2.hooks import HookGate, file_hooks
 from harness2.process import cancellable
 from harness2.provider import ChatModel, ProviderError
 from harness2.runtime import (
@@ -228,7 +229,9 @@ class OmnigentTools:
         agent: str,
         workspace: WorkspaceTools,
         schemas: list[dict],
+        gate: HookGate | None = None,
     ):
+        self.gate = gate or HookGate()
         self.ctx = ctx
         self.agent = agent
         self.workspace = workspace
@@ -284,6 +287,18 @@ class OmnigentTools:
             if authorized != {}:
                 raise ValueError(denial or "Unsupported check transformation.")
         receipts = await self.workspace.verify()
+        return await self.gate.verify(await self._release(receipts), self._hook_checks)
+
+    async def _hook_checks(self, names):
+        authorized, denial = await self.tool_policy("run_checks", {})
+        if authorized != {}:
+            raise ValueError(denial or "Omnigent withheld hook approval.")
+        receipts = await cancellable(
+            engine.run_checks, names, self.workspace._catalog, self.workspace._workspace
+        )
+        return await self._release([{**r, "max_retries": 1} for r in receipts])
+
+    async def _release(self, receipts):
         if receipts:
             data = {
                 "name": "run_checks",
@@ -322,12 +337,30 @@ class OmnigentTools:
         call_id = _new_id("call")
         encoded = json.dumps(authorized)
         if name in self.upstream:
-            output = await self.ctx.dispatch_tool(call_id, name, encoded, self.agent)
-            try:
-                result = json.loads(output)
-            except (ValueError, TypeError, RecursionError):
-                result = output[:_MAX_TOOL_OUTPUT]
-            return result if isinstance(result, dict) else {"result": result}
+
+            async def dispatch():
+                output = await self.ctx.dispatch_tool(
+                    call_id, name, encoded, self.agent
+                )
+                try:
+                    result = json.loads(output)
+                except (ValueError, TypeError, RecursionError):
+                    result = output[:_MAX_TOOL_OUTPUT]
+                return result if isinstance(result, dict) else {"result": result}
+
+            if self.workspace_checks and name in engine.HOOK_TOOLS:
+                spec = (await self.snapshot())["spec"]
+                before, after = file_hooks(
+                    spec,
+                    name,
+                    authorized,
+                    self.workspace._catalog,
+                    self.workspace._workspace,
+                )
+                return await self.gate.around(
+                    before, after, self._hook_checks, dispatch
+                )
+            return await dispatch()
 
         item = {
             "id": _new_id("fc"),
@@ -455,7 +488,7 @@ class _ModelRunner:
         )
         self.context_window = getattr(self.provider, "context_window", None)
 
-    def capture(self, text: str) -> None:
+    async def capture(self, text: str) -> None:
         self.chunk_bytes += len(text.encode("utf-8"))
         if self.chunk_bytes <= MAX_ASSISTANT_BYTES:
             self.chunks.append(text)
@@ -557,6 +590,7 @@ class _ModelRunner:
                 response = {**response, "content": revised}
         return response
 
+
 class Harness2App(HarnessApp):
     """One Omnigent worker retains only its own ephemeral baseline draft."""
 
@@ -564,6 +598,7 @@ class Harness2App(HarnessApp):
         super().__init__()
         self._session_id: str | None = None
         self._memory: MemorySession | None = None
+        self._gate = HookGate()
 
     def _session(self, session_id: str, catalog: dict) -> SessionAPI | MemorySession:
         url = os.environ.get("H2_URL")
@@ -668,7 +703,7 @@ class Harness2App(HarnessApp):
                 workspace=workspace, catalog=catalog, session=session, files=False
             )
             tools = OmnigentTools(
-                ctx, request.model or "harness2", work, request.tools or []
+                ctx, request.model or "harness2", work, request.tools or [], self._gate
             )
             history, prompt, images = _messages(request.input)
 
@@ -695,7 +730,7 @@ class Harness2App(HarnessApp):
                 session.close()
 
     @staticmethod
-    def _progress(
+    async def _progress(
         ctx: TurnContext, request: CreateResponseRequest, event: dict
     ) -> None:
         """Surface completion-check receipts as tool activity items."""
@@ -724,6 +759,7 @@ class Harness2App(HarnessApp):
                 "status": "completed",
             },
         )
+
     async def run_turn(self, request: CreateResponseRequest, ctx: TurnContext) -> None:
         if ctx.cancelled.is_set():
             return

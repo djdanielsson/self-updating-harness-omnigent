@@ -12,6 +12,7 @@ from sqlalchemy.engine import make_url
 
 from . import engine
 from .extensions import Extensions
+from .hooks import HookGate, file_hooks
 from .journal import Journal
 from .process import cancellable, execute
 from .provider import ChatModel
@@ -132,6 +133,7 @@ class Reader:
 class CodingTools:
     parallel_reads = frozenset(_READ_ONLY | {"delegate"})
     show_diagnostics = True
+    show_details = True
 
     def __init__(
         self, args, store, grant, workspace, catalog, approve=console_approval
@@ -151,7 +153,7 @@ class CodingTools:
         )
         self.journal = Journal(store, grant)
         self.extensions = Extensions(args.extensions, workspace, approve)
-        self.failed_hooks = set()
+        self.gate = HookGate(self.journal.pending_hooks, self.journal.save_hooks)
         self.model_id = args.model or os.getenv("H2_MODEL")
         self.reasoning_effort = getattr(args, "reasoning_effort", None) or os.getenv(
             "H2_REASONING_EFFORT"
@@ -207,18 +209,7 @@ class CodingTools:
         )
 
     async def verify(self):
-        receipts = await self.files.verify()
-        present = {r["name"] for r in receipts}
-        for r in await self.checks(sorted(self.failed_hooks - present)):
-            receipts.append({**r, "max_retries": 1})
-        self.failed_hooks.difference_update(r["name"] for r in receipts if r["ok"])
-        return receipts
-
-    async def _hook(self, spec, name, phase, paths):
-        names = engine.hook_plan(spec, name, phase, paths, set(self.catalog))
-        results = await self.checks(names)
-        self.failed_hooks.update(r["name"] for r in results if not r["ok"])
-        return results
+        return await self.gate.verify(await self.files.verify(), self.checks)
 
     async def _delegate(self, args):
         if (
@@ -292,16 +283,10 @@ class CodingTools:
             return {"receipts": await self.checks(checks)}
         if name not in engine.HOOK_TOOLS or not spec.get("hooks"):
             return await self.files.call(name, args)
-        path = args.get("path", ".")
-        paths = [] if path == "." else [path]
-        before = await self._hook(spec, name, "before", paths)
-        if any(not r["ok"] for r in before):
-            return {"error": "Before-hook blocked this action.", "receipts": before}
-        result = await self.files.call(name, args)
-        after = await self._hook(spec, name, "after", paths)
-        if before or after:
-            result["hooks"] = before + after
-        return result
+        before, after = file_hooks(spec, name, args, self.catalog, self.workspace)
+        return await self.gate.around(
+            before, after, self.checks, lambda: self.files.call(name, args)
+        )
 
     async def run(
         self,
@@ -321,7 +306,13 @@ class CodingTools:
         self.delegated = 0
         context = await self.files.instructions(prompt)
         history = self.journal.context(conversation.turns, conversation.through)
-        recovery = self.journal.start(prompt, conversation.count + 1, recover=recover)
+        recovery = self.journal.start(
+            prompt,
+            conversation.count + 1,
+            recover=recover,
+            workspace=str(self.workspace),
+        )
+        self.journal.data["model"] = self.model_id
         async with self.extensions:
             result = await run_agent(
                 model=model,
