@@ -49,7 +49,42 @@ def add_commands(commands) -> None:
     doctor.add_argument("--catalog", type=Path)
 
 
+def _positive(value):
+    n = int(value)
+    if not 1 <= n <= 2**31 - 1:
+        raise argparse.ArgumentTypeError("specify a positive 32-bit integer")
+    return n
+
+
 def _session_options(run):
+    run.add_argument(
+        "--workers",
+        type=int,
+        choices=range(9),
+        default=0,
+        help="Isolated workers available to the model per prompt (default 0)",
+    )
+    run.add_argument(
+        "--worker-tokens",
+        type=_positive,
+        default=64000,
+        help="Worker token budget (default 64000)",
+    )
+    run.add_argument(
+        "--worker-turns",
+        type=_positive,
+        default=12,
+        choices=range(1, 61),
+        metavar="1..60",
+        help="Worker model call limit (default 12)",
+    )
+    run.add_argument(
+        "--worker-timeout",
+        dest="worker_seconds",
+        type=_positive,
+        default=300,
+        help="Worker runtime in seconds (default 300)",
+    )
     run.add_argument(
         "--shell",
         action="store_true",
@@ -304,6 +339,7 @@ async def run_task(args: argparse.Namespace, store: Store) -> bool:
     try:
         result = await tools.run(model, conversation, args.prompt, report, image=image)
     finally:
+        await tools.workers.close()
         await tools.shell.close()
     final = await tools.snapshot()
     if tools.journal.data["usage"]:
@@ -330,6 +366,11 @@ async def run_task(args: argparse.Namespace, store: Store) -> bool:
         )
     else:
         print(result["text"])
+        for job in result.get("workers", []):
+            message = f"Worker {job['id']}  {job['status']}"
+            if job["status"] == "review":
+                message += f"  ·  h2 --write --project {project} --resume {grant['session_id']} then /review {job['id']}"
+            print(message, file=sys.stderr)
         if result["status"] != "completed":
             print("Task blocked", file=sys.stderr)
         if grant["digest"] != final["digest"]:

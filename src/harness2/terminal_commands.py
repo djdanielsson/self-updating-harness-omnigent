@@ -4,12 +4,14 @@ import argparse
 import shlex
 from uuid import uuid4
 
+from . import worker_commands
 from .models import is_model_allowed
 from .planning import search
 from .routes import diagnose
 from .timeline import rewind_session
 
 COMMANDS = {
+    **worker_commands.COMMANDS,
     "/plan": "[on|off|TASK]   Toggle read-only planning or plan a task",
     "/tasks": "[add|edit|done|open|remove|clear]   Review or update the checklist",
     "/search": "TEXT   Find prompts and answers across this project",
@@ -100,9 +102,13 @@ def permissions(app, value):
 async def run_command(app, name, value):
     tools = app.tools
     chat = app.conversation
+    if name in worker_commands.COMMANDS:
+        return await worker_commands.command(app, name, value)
     if name == "/plan":
         enable = not tools.plan.enabled if not value else value != "off"
-        if enable and (tools.shell.active or tools.gate.pending):
+        if enable and (
+            tools.shell.active or tools.workers.running or tools.gate.pending
+        ):
             raise ValueError("Stop running jobs and finish pending verification first.")
         tools.plan.save(tools.plan.items, enabled=enable)
         app.line(tools.plan.render())
@@ -147,7 +153,7 @@ async def run_command(app, name, value):
             raise ValueError(
                 "Choose a completed turn from /timeline, or 0 for the beginning."
             )
-        if tools.shell.active:
+        if tools.shell.active or tools.workers.running:
             raise ValueError("Stop running jobs before rewinding.")
         if not await app.approve(
             "rewind",

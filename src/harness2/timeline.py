@@ -60,11 +60,19 @@ def _may_have_edited(data: dict) -> bool:
     if data.get("inherited"):
         return False
     for item in data.get("tools", []):
-        if item["call"]["function"]["name"] in _WRITES:
+        name = item["call"]["function"]["name"]
+        if name in _WRITES or name == "merge_worker":
             try:
                 result = json.loads(item["result"]) if item["result"] else None
             except (TypeError, ValueError):
                 return True
+            if (
+                name == "merge_worker"
+                and isinstance(result, dict)
+                and "error" in result
+                and "merged" not in result
+            ):
+                continue
             if result != {"error": "Permission denied."}:
                 return True
     return False
@@ -126,6 +134,7 @@ def _revise(
                     "failures": failures,
                     "pending_hooks": pending,
                 }
+                data.pop("context_tokens", None)
                 db.execute(
                     update(_runs).where(_runs.c.id == retained.id).values(data=data)
                 )

@@ -1,6 +1,7 @@
-"""Settings, file completion and clipboard support for the terminal client."""
+"""Settings, context meter, file completion and clipboard support."""
 
 import asyncio
+import json
 import os
 import re
 import shutil
@@ -10,10 +11,12 @@ from dataclasses import dataclass
 from heapq import nsmallest
 from pathlib import Path
 
+from rich.text import Text
 from textual.binding import Binding
 from textual.theme import BUILTIN_THEMES, Theme
 
 from .coding import MAX_IMAGE_BYTES
+from .runtime import MAX_CONTEXT_BYTES
 
 HARNESS_THEME = Theme(
     name="harness-dark",
@@ -170,31 +173,121 @@ def match_files(paths: list[str], query: str) -> list[str]:
     return [path for _, path in nsmallest(40, scores)]
 
 
-def context_status(
-    data: dict, model: str | None, history: list[dict], summary: str
-) -> str:
-    if not model:
-        return ""
-    tokens = data.get("context_tokens") if data.get("model") in {None, model} else None
-    if tokens is None:
-        text_bytes = len(summary.encode("utf-8", "replace")) + sum(
-            len(message["content"].encode("utf-8", "replace")) for message in history
-        )
-        tokens = (text_bytes + 3) // 4
-        context = f"Ctx ~{tokens:,}"
-    else:
-        context = f"Ctx {tokens:,}"
+def configured_context_window() -> int | None:
     try:
         window = int(os.getenv("H2_CONTEXT_WINDOW", "0"))
     except ValueError:
-        window = 0
-    if 1 <= window <= 1_000_000_000:
-        percentage = (100 * tokens + window // 2) // window
-        context += f"/{window:,} ({percentage:,}%)"
-    if (cost := data.get("usage", {}).get("cost_usd")) is not None:
-        amount = f"{cost:.4f}" if cost == 0 or cost >= 0.0001 else f"{cost:.2g}"
-        context += f"  ·  ${amount} task"
-    return context
+        return None
+    return window if 1 <= window <= 1_000_000_000 else None
+
+
+def conversation_bytes(messages: list[dict], summary: str) -> int:
+    """Approximate request bytes from the conversation material we can see."""
+    if summary:
+        messages = [{"role": "assistant", "content": summary}, *messages]
+    return len(json.dumps(messages, separators=(",", ":"))) if messages else 0
+
+
+@dataclass(frozen=True)
+class ContextUsage:
+    window: int | None
+    reported_tokens: int | None
+    payload_bytes: int
+    cost_usd: float | None = None
+
+    @property
+    def tokens(self) -> int:
+        if self.reported_tokens is not None:
+            return self.reported_tokens
+        return (self.payload_bytes + 3) // 4
+
+    @property
+    def occupancy(self) -> tuple[int, int]:
+        return (
+            (self.tokens, self.window)
+            if self.window is not None
+            else (self.payload_bytes, MAX_CONTEXT_BYTES)
+        )
+
+    @property
+    def percentage(self) -> int:
+        used, capacity = self.occupancy
+        return 100 * used // capacity
+
+    def detail(self) -> list[str]:
+        source = (
+            "latest provider request"
+            if self.reported_tokens is not None
+            else "estimate from conversation bytes"
+        )
+        lines = [f"Input tokens  {self.tokens:,} ({source})"]
+        if self.window is None:
+            lines.extend(
+                [
+                    "Model window  unspecified (set H2_CONTEXT_WINDOW)",
+                    f"Harness payload estimate  {self.payload_bytes:,}/{MAX_CONTEXT_BYTES:,} bytes ({self.percentage}%)",
+                ]
+            )
+        else:
+            remaining = max(0, self.window - self.tokens)
+            lines.append(
+                f"Model window  {self.window:,} tokens · {self.percentage}% used · {remaining:,} free"
+            )
+        return lines
+
+    def meter(self, width: int, theme: Theme) -> Text:
+        """Render one line, preserving the percentage and segments as space shrinks."""
+        percent = f"{self.percentage:,}%"
+        if self.window is not None:
+            estimate = "~" if self.reported_tokens is None else ""
+            label = f"Ctx {estimate}{self.tokens:,}/{self.window:,} ({percent})"
+            short = f"Ctx {estimate}{percent}"
+        else:
+            estimate = "~" if self.reported_tokens is None else ""
+            label = f"Payload ~{percent}  ·  {estimate}{self.tokens:,} tok"
+            short = f"Payload ~{percent}"
+
+        minimum_meter_width = 6  # room for four segments and their separator
+        if len(label) + minimum_meter_width > width:
+            label = short
+        if len(label) > width:
+            clipped = Text(label, no_wrap=True, overflow="ellipsis")
+            clipped.truncate(width)
+            return clipped
+
+        cost = ""
+        if self.cost_usd is not None:
+            amount = self.cost_usd
+            cost = (
+                f"  ·  ${amount:.4f} task"
+                if amount == 0 or amount >= 0.0001
+                else f"  ·  ${amount:.2g} task"
+            )
+            if len(label) + len(cost) + minimum_meter_width > width:
+                cost = ""
+
+        cells = min(12, width - len(label) - len(cost) - 2)
+        meter = Text(no_wrap=True, overflow="ellipsis")
+        if cells >= 4:
+            used, capacity = self.occupancy
+            filled = (used * cells + capacity // 2) // capacity
+            filled = (
+                min(cells - 1, max(1, filled))
+                if 0 < used < capacity
+                else min(cells, filled)
+            )
+            color = (
+                theme.error
+                if self.percentage >= 90
+                else theme.warning
+                if self.percentage >= 70
+                else theme.primary
+            )
+            meter.append("▰" * filled, style=color)
+            meter.append("▱" * (cells - filled), style="dim")
+            meter.append("  ")
+        meter.append(label + cost)
+        return meter
 
 
 def _clipboard_commands():

@@ -4,7 +4,9 @@ Type `@` in a prompt to find workspace files. Enter part of a path or a few lett
 
 Tool calls appear as collapsed rows. Click a row or focus it and press Enter to inspect its output. Ctrl+O expands or collapses all tool rows. Use `/tools` to inspect the latest task's journaled tool results after resuming.
 
-The footer shows the latest request's reported input tokens and the latest task's cost when available. Set `H2_CONTEXT_WINDOW` to show the model's window size and used percentage. A `~` marks an estimate based on conversation text while provider usage is unavailable. [Provider settings](providers.md)
+The footer's context meter uses filled segments for used space and outlined segments for free space. It turns amber at 70% and red at 90%. Set `H2_CONTEXT_WINDOW` to show input tokens against the model's window. A `~` marks an estimate from recent conversation material and streamed text when provider usage is unavailable. When the window is unspecified, `Payload` shows an estimate against the harness's request byte limit. The footer also shows the latest task cost when available and space allows. Use `/context` for the full breakdown. [Provider settings](providers.md)
+
+![Harness² terminal showing /context and a 75% amber meter with sample provider counts](context-meter.png)
 
 ## Paste a clipboard image
 

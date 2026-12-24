@@ -430,6 +430,7 @@ async def run_agent(
     images: list[dict] | None = None,
     reference: str = "",
     auto_rollback: bool = False,
+    before_finish=None,
 ) -> dict:
     """Run one request. Completion requires successful checks for the current draft."""
     if not _text(prompt, MAX_TOOL_ARGUMENT_BYTES) or not prompt.strip():
@@ -654,6 +655,9 @@ async def run_agent(
             work = _recent(work, MAX_CONTEXT_MESSAGES, MAX_CONTEXT_BYTES)
             continue
 
+        if before_finish and (feedback := await before_finish()):
+            work.append([{"role": "user", "content": feedback}])
+            continue
         try:
             raw_receipts = await tools.verify()
             receipts = _receipts(raw_receipts, allowed)

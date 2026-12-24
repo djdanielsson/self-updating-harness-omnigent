@@ -5,7 +5,7 @@ import asyncio
 import json
 import os
 import re
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime
 from pathlib import Path
 from time import monotonic
@@ -20,6 +20,7 @@ from textual.color import Color
 from textual.containers import Horizontal, VerticalScroll
 from textual.widgets import Collapsible, Markdown, Static, TextArea
 
+from . import worker_commands
 from .cli import draft_diff
 from .coding import CodingTools, attach, attach_image
 from .conversation import Conversation
@@ -42,15 +43,18 @@ from .store import Store
 from .terminal_commands import COMMANDS, run_command
 from .terminal_ui import (
     HARNESS_THEME,
+    ContextUsage,
     TerminalSettings,
     clipboard_image,
-    context_status,
+    configured_context_window,
+    conversation_bytes,
     file_reference,
     file_reference_at,
     match_files,
     shortcut,
 )
 from .timeline import clear_session, fork_session
+from .worker_pool import label as worker_label
 from .worktrees import session_workspace
 
 _COMMANDS = {
@@ -247,7 +251,7 @@ class HarnessApp(App):
     #prompt:focus { border: none; }
     #prompt .text-area--placeholder { color: $text-muted; }
     #footer { margin: 0 2; height: 1; color: $text-muted; }
-    #model { width: 1fr; height: 1; }
+    #model { width: 1fr; height: 1; text-overflow: ellipsis; text-wrap: nowrap; }
     #hints, #usage { width: auto; height: 1; color: $text-muted; }
     """
 
@@ -318,6 +322,7 @@ class HarnessApp(App):
         self.workspace = workspace
         self.bash_id = None
         self.live_output = {}
+        self.worker_rows = {}
         self.completion_paths = None
         tools.shell.on_event = self.shell_output
         self.attachment = None
@@ -341,6 +346,10 @@ class HarnessApp(App):
                 self.reasoning_effort = effort
         self._sync_model()
         self.conversation = conversation
+        self.context_window = None
+        self.context_in_task = False
+        self.context_stream_bytes: int | None = None
+        self.context_dirty = False
         self.prompts = [t["prompt"] for t in conversation.turns]
         self.position = len(self.prompts)
         self.unsent = ""
@@ -348,6 +357,11 @@ class HarnessApp(App):
     def _sync_model(self) -> None:
         """Keep subagents and compaction on the model chosen for this session."""
         self.tools.model_factory = lambda: self.make_model(self.model_id, stream=False)
+        self.tools.workers.factory = lambda model, effort: self._make_model(
+            model, effort, stream=False
+        )
+        self.tools.workers.provider = self.provider
+        self.tools.workers.notify = self.worker_event
         self.tools.model_id = self.model_id
         self.tools.reasoning_effort = self.reasoning_effort
 
@@ -416,6 +430,10 @@ class HarnessApp(App):
 
     def restore_chat(self) -> None:
         self.session_label()
+        if self.tools.workers.jobs:
+            self.line(
+                f"Saved workers · /workers to inspect {len(self.tools.workers.jobs)} reports"
+            )
         if self.tools.journal.interrupted:
             self.line(
                 "Unfinished task  ·  /tools to inspect  ·  /recover to continue",
@@ -486,15 +504,46 @@ class HarnessApp(App):
         if self.reasoning_effort:
             label += f"  ·  thinking {self.reasoning_effort}"
         self.query_one("#model", Static).update(_plain(label))
-        self.query_one("#usage", Static).update(
-            context_status(
-                self.tools.journal.data,
-                self.model_id,
-                self.history,
-                self.conversation.summary,
-            )
-        )
+        self.refresh_context()
         self._hints()
+
+    def measure_context(self, history: list[dict]) -> ContextUsage:
+        data = self.tools.journal.data
+        matching_model = data.get("model") in {None, self.model_id}
+        tokens = data.get("context_tokens") if matching_model else None
+        if self.context_in_task and (prompt := data.get("prompt")):
+            history = [
+                *history,
+                {"role": "user", "content": prompt},
+                *self.tools.journal.messages(data),
+            ]
+        limit = self.snapshot["spec"].get("policy", {}).get("context_messages", 32)
+        return ContextUsage(
+            self.context_window or configured_context_window(),
+            tokens if type(tokens) is int and tokens >= 0 else None,
+            conversation_bytes(history[-limit:], self.conversation.summary),
+            data.get("usage", {}).get("cost_usd") if matching_model else None,
+        )
+
+    def refresh_context(self) -> None:
+        history = self.tools.journal.context(
+            self.conversation.turns, self.conversation.through
+        )
+        self.context_usage = self.measure_context(history)
+        self.draw_context()
+
+    def draw_context(self, terminal_width: int | None = None) -> None:
+        self.context_dirty = False
+        available = max(0, (terminal_width or self.size.width) - 4)
+        model_space = min(24, max(0, (available - 20) // 2))
+        width = available - model_space
+        usage = self.context_usage
+        if self.context_stream_bytes is not None:
+            usage = replace(
+                usage, payload_bytes=usage.payload_bytes + self.context_stream_bytes
+            )
+        content = usage.meter(width, self.current_theme) if self.model_id else Text()
+        self.query_one("#usage", Static).update(content)
 
     def _hints(self) -> None:
         send = self.settings.key_label("submit")
@@ -514,9 +563,10 @@ class HarnessApp(App):
             hint = f"{send} send   {self.settings.key_label('newline')} newline   / commands"
         self.query_one("#hints", Static).update(hint)
 
-    def on_resize(self) -> None:
+    def on_resize(self, event: events.Resize) -> None:
         if hasattr(self, "editor"):
             self._hints()
+            self.draw_context(event.size.width)
 
     def line(self, content: str, style: str = "note message") -> Static:
         item = Static(_plain(content), markup=False, classes=style)
@@ -524,6 +574,8 @@ class HarnessApp(App):
         return item
 
     def tick(self) -> None:
+        if self.context_dirty:
+            self.draw_context()
         if self.job:
             elapsed = monotonic() - self.started
             dot = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"[int(elapsed * 9) % 10]
@@ -713,7 +765,7 @@ class HarnessApp(App):
             self.submit()
 
     def open_sessions(self) -> None:
-        sessions = self.tools.journal.picker(self.project)
+        sessions = self.tools.workers.picker(self.project)
         if not sessions:
             self.line("No saved conversations for this project yet.")
             return
@@ -773,6 +825,9 @@ class HarnessApp(App):
         if not url or not model:
             raise ValueError("Configure the profile endpoint and model first.")
         ChatModel(base_url=url, model=model, **auth(profile))
+        if name != self.route_name or model != self.model_id:
+            self.tools.journal.reset_context()
+            self.context_window = None
         self.args.base_url = url
         self.profile, self.route_name = profile, name
         self.reasoning_effort = self.backup = None
@@ -793,6 +848,9 @@ class HarnessApp(App):
         if not self.args.base_url:
             raise ValueError("Set H2_BASE_URL before starting Harness².")
         self._make_model(model_id, effort)  # validate the endpoint and settings
+        if model_id != self.model_id:
+            self.tools.journal.reset_context()
+            self.context_window = None
         self.model_id = model_id
         self.reasoning_effort = effort
         self._sync_model()
@@ -871,6 +929,14 @@ class HarnessApp(App):
                     self.line(str(error), "error message")
                 return
         if self.job:
+            name, _, value = prompt.partition(" ")
+            if name in worker_commands.LIVE:
+                try:
+                    worker_commands.live(self, name, value.strip())
+                except ValueError as error:
+                    self.line(str(error), "error message")
+                self.enter_text("")
+                return
             if (
                 prompt.startswith("/steer ")
                 and len(prompt.encode())
@@ -903,7 +969,20 @@ class HarnessApp(App):
         self.job.add_done_callback(self.finished)
         self._hints()
 
+    def show_diff(self, diff):
+        self.chat.mount(
+            Static(
+                Syntax(
+                    _plain(diff), "diff", word_wrap=True, background_color="default"
+                ),
+                classes="message",
+            )
+        )
+
     async def approve(self, name, args):
+        if name == "merge_worker":
+            args = dict(args)
+            self.show_diff(args.pop("diff"))
         previous = self.editor.text
         self.enter_text("")
         self.activity = "Awaiting approval"
@@ -949,6 +1028,7 @@ class HarnessApp(App):
         return message
 
     async def switch_session(self, options, grant=None):
+        old_workers = self.tools.workers
         old_shell = self.tools.shell
         self.session_routes[self.snapshot["session_id"]] = (
             self.route_name,
@@ -978,6 +1058,8 @@ class HarnessApp(App):
         else:
             self.backup = None
         self._sync_model()
+        old_workers.notify = None
+        await old_workers.close()
         old_shell.on_event = None
         await old_shell.close()
         self.query_one("#name", Static).update(
@@ -985,6 +1067,7 @@ class HarnessApp(App):
         )
         await self.chat.remove_children()
         self.restore_chat()
+        self.refresh_status()
 
     async def branch(self, name, *, frozen=False, through=None, options=None):
         if self.tools.gate.pending:
@@ -997,6 +1080,12 @@ class HarnessApp(App):
             options.worktree = self.workspace != self.root_workspace or options.worktree
         options.resume = None
         await self.switch_session(options, grant)
+
+    def worker_event(self, job):
+        key = job["id"]
+        if key not in self.worker_rows:
+            self.worker_rows[key] = self.line("")
+        self.worker_rows[key].update(Text(_plain(worker_label(job))))
 
     def shell_output(self, event):
         key = event["id"]
@@ -1042,6 +1131,8 @@ class HarnessApp(App):
         if self.job:
             self.job.cancel()
             await asyncio.gather(self.job, return_exceptions=True)
+        self.tools.workers.notify = None
+        await self.tools.workers.close()
         self.tools.shell.on_event = None
         await self.tools.shell.close()
 
@@ -1060,6 +1151,8 @@ class HarnessApp(App):
             )
             return
         model = self.make_model(self.model_id)
+        window = getattr(model, "context_window", None)
+        self.context_window = window if type(window) is int and window > 0 else None
         if self.args.auto_compact and self.conversation.needs_compaction(
             self.snapshot["spec"], self.tools.journal, model
         ):
@@ -1068,6 +1161,7 @@ class HarnessApp(App):
         try:
             self._sync_model()
             image, self.attachment = self.attachment, None
+            self.context_in_task = True
             result = await self.tools.run(
                 model,
                 self.conversation,
@@ -1078,6 +1172,8 @@ class HarnessApp(App):
                 image=image,
             )
         finally:
+            self.context_in_task = False
+            self.context_stream_bytes = None
             self.snapshot = await self.tools.snapshot()
         self.drop_preview()
         if result["status"] == "completed":
@@ -1092,6 +1188,8 @@ class HarnessApp(App):
         await self.conversation.compact(
             self.make_model(self.model_id, stream=False), focus
         )
+        self.tools.journal.reset_context()
+        self.refresh_context()
         self.line(
             f"Summarized through turn {self.conversation.through}  ·  /summary to review",
             "success message",
@@ -1125,8 +1223,12 @@ class HarnessApp(App):
         if self.preview is None:
             self.preview = self.line("", "preview message")
         self.activity = "Drafting · unverified"
-        self.partial += _plain(chunk)
+        chunk = _plain(chunk)
+        self.partial += chunk
         self.preview.update(self.partial)
+        if self.context_stream_bytes is not None:
+            self.context_stream_bytes += len(json.dumps(chunk)) - 2
+            self.context_dirty = True
 
     def drop_preview(self) -> None:
         if self.preview is not None:
@@ -1137,8 +1239,13 @@ class HarnessApp(App):
     async def report(self, event: dict) -> None:
         kind = event["type"]
         if kind == "request":
+            self.drop_preview()
             self.activity = f"Thinking · turn {event['turn']}"
+            self.tools.journal.reset_context()
+            self.context_stream_bytes = 0
+            self.refresh_context()
         elif kind == "usage":
+            self.context_stream_bytes = None
             self.refresh_status()
         elif kind == "tool":
             self.drop_preview()
@@ -1220,17 +1327,7 @@ class HarnessApp(App):
             case "/changes":
                 diff = await self.tools.files.changes()
                 if diff:
-                    self.chat.mount(
-                        Static(
-                            Syntax(
-                                _plain(diff),
-                                "diff",
-                                word_wrap=True,
-                                background_color="default",
-                            ),
-                            classes="message",
-                        )
-                    )
+                    self.show_diff(diff)
                 else:
                     self.line("No tracked changes.")
             case "/rename":
@@ -1239,24 +1336,39 @@ class HarnessApp(App):
                 )
                 self.line("Renamed conversation to " + value)
             case "/context":
-                usage = self.tools.journal.data.get("usage", {})
-                window = (
-                    getattr(self.make_model(self.model_id), "context_window", None)
-                    if self.model_id and self.args.base_url
-                    else None
+                data = self.tools.journal.data
+                history = self.tools.journal.context(
+                    self.conversation.turns, self.conversation.through
                 )
-                info = {
-                    "history_messages": len(
-                        self.tools.journal.context(
-                            self.conversation.turns, self.conversation.through
+                usage_view = self.measure_context(history)
+                details = usage_view.detail()
+                details.append(
+                    f"History  {len(history)} messages · {self.conversation.through} summarized turns"
+                )
+                if usage := data.get("usage"):
+                    counts = [
+                        f"{usage[key]:,} {label}"
+                        for key, label in (
+                            ("prompt_tokens", "input"),
+                            ("completion_tokens", "output"),
+                            ("total_tokens", "total"),
                         )
-                    ),
-                    "window_tokens": window or "unspecified",
-                    "summarized_turns": self.conversation.through,
-                    "last_task": usage,
-                    "failed_checks": self.tools.journal.data.get("failures", {}),
-                }
-                self.line(json.dumps(info, indent=2, default=str))
+                        if key in usage
+                    ]
+                    if "cost_usd" in usage:
+                        counts.append(f"${usage['cost_usd']:.6f}")
+                    if counts:
+                        details.append("Latest task  " + " · ".join(counts))
+                if (
+                    usage_view.percentage >= 70
+                    and self.conversation.count - self.conversation.through > 1
+                ):
+                    details.append(
+                        "Use /compact to summarize earlier turns and free up context."
+                    )
+                if failures := data.get("failures"):
+                    details.append("Failed checks  " + json.dumps(failures))
+                self.line("\n".join(details))
             case "/image":
                 self.attachment = attach(value) if value else None
                 self.line(
@@ -1289,11 +1401,13 @@ class HarnessApp(App):
             case "/older":
                 await self.older()
             case "/clear":
-                if self.tools.shell.active:
+                if self.tools.shell.active or self.tools.workers.running:
                     raise ValueError("Stop running jobs before clearing.")
                 await clear_session(self.store, self.tools.journal, self.tools.files)
                 self.conversation.reload()
                 self.tools.plan.save([], enabled=False)
+                self.tools.workers.clear()
+                self.worker_rows.clear()
                 self.live_output.clear()
                 self.earliest = 1
                 self.prompts.clear()

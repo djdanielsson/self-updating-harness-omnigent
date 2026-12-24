@@ -45,6 +45,12 @@ Try “Review @README.md and find the test suite. Ask before running it.” Type
 
 [Terminal shortcuts, themes and clipboard](docs/terminal-ui.md) · [Worktrees, forks and rewind](docs/timeline.md) · [Shell jobs and approvals](docs/shell.md)
 
+### Parallel coding and context usage
+
+Open a Git checkout with `h2 --write --workers 2`. Start a task with `/worker Add a regression test for empty input`, then keep working. Use `/workers` to find the ID, `/review ID` to read the diff and `/merge ID` to approve it. Each [isolated worker](docs/workers.md) starts from committed HEAD. Proposals survive a restart.
+
+The [context meter](docs/terminal-ui.md) in the footer turns amber at 70% and red at 90%. Set `H2_CONTEXT_WINDOW` to your model’s token limit for window usage. Without a configured window, the bar shows estimated harness payload usage. Type `/context` for details.
+
 ### Inside the terminal
 
 Type `/` to open the command list. The arrow keys select a command and Tab completes it. Enter sends a message, Ctrl+J adds a line, and ↑ recalls a previous prompt. Use Page Up and Page Down for scrollback, Ctrl+End to follow new output, Esc to stop a turn, and Ctrl+D to quit when idle. Cancelling keeps any completed edits.
@@ -72,6 +78,9 @@ Type `/` to open the command list. The arrow keys select a command and Tab compl
 | `/search TEXT`, `/timeline` | Search this project's conversations or inspect turn numbers |
 | `/new --worktree`, `/worktree` | Start an isolated Git checkout or display the active path |
 | `/shell COMMAND`, `/bg COMMAND`, `/jobs`, `/log ID`, `/stop ID` | Use persistent Bash and manage background jobs |
+| `/worker TASK`, `/workers [ID]` | Start an isolated worker or inspect its progress and report |
+| `/tell ID MESSAGE`, `/cancel ID` | Steer or stop a worker |
+| `/review ID`, `/merge ID`, `/discard ID` | Inspect, apply or discard a proposal |
 | `/permissions` | List remembered actions and revoke them |
 | `/provider NAME`, `/fallback MODEL`, `/doctor` | Switch configured endpoints, choose a backup model or diagnose settings |
 | `/help`, `/quit` | Show shortcuts or leave the terminal |

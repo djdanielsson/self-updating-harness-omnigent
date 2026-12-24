@@ -301,6 +301,10 @@ def _file_state(info: os.stat_result) -> tuple:
     )
 
 
+def _identity(info: os.stat_result) -> tuple[int, int]:
+    return info.st_dev, info.st_ino
+
+
 def _read_data(directory: int, name: str) -> tuple[bytes, os.stat_result]:
     current = os.stat(name, dir_fd=directory, follow_symlinks=False)
     if not _regular(current):
@@ -381,6 +385,12 @@ def _text_output(text: str, truncated: bool) -> dict:
 @dataclass(frozen=True)
 class _FileTurn:
     seq: int
+
+
+@dataclass(frozen=True)
+class _ChangeState:
+    parent: tuple[int, int]
+    entry: tuple | None
 
 
 class WorkspaceTools:
@@ -765,9 +775,12 @@ class WorkspaceTools:
         _decode(data)
         return Entry(info.st_mode & 0o777, data), _file_state(info)
 
-    def _validate_change(self, change: Change) -> tuple | None:
+    def _validate_change(
+        self, change: Change, removing: set[str] | None = None
+    ) -> _ChangeState:
         parts = path_parts(change.path)
         with self._directory(parts[:-1]) as directory:
+            parent = _identity(os.fstat(directory))
             entry, fingerprint = self._read_entry(directory, parts[-1])
             if entry != change.before:
                 raise ValueError(
@@ -775,13 +788,17 @@ class WorkspaceTools:
                 )
             if entry is not None and entry.data is None:
                 with self._directory(parts) as child, os.scandir(child) as contents:
-                    if next(contents, None) is not None:
+                    if any(
+                        not removing or item.name not in removing for item in contents
+                    ):
                         raise ValueError(
                             f"workspace directory is not empty: {change.path}"
                         )
-        return fingerprint
+        return _ChangeState(parent, fingerprint)
 
-    def _replace_entry(self, change: Change, fingerprint: tuple | None) -> None:
+    def _replace_entry(
+        self, change: Change, expected: _ChangeState
+    ) -> tuple[int, int] | None:
         parts = path_parts(change.path)
         name = parts[-1]
         with self._directory(parts[:-1]) as directory:
@@ -791,7 +808,11 @@ class WorkspaceTools:
                 )
             except FileNotFoundError:
                 current = None
-            if current != fingerprint:
+            fingerprint = expected.entry
+            if (
+                current != fingerprint
+                or _identity(os.fstat(directory)) != expected.parent
+            ):
                 raise ValueError(
                     f"workspace path changed during transaction: {change.path}"
                 )
@@ -803,6 +824,7 @@ class WorkspaceTools:
                     os.unlink(name, dir_fd=directory)
             elif target.data is None:
                 os.mkdir(name, mode=0o755, dir_fd=directory)
+                return _identity(os.stat(name, dir_fd=directory, follow_symlinks=False))
             else:
                 with _temporary_file(directory, target.data, target.mode) as temp:
                     if fingerprint is None:
@@ -822,14 +844,46 @@ class WorkspaceTools:
                         os.replace(
                             temp, name, src_dir_fd=directory, dst_dir_fd=directory
                         )
+        return None
 
     def _apply_changes(self, changes: list[Change]) -> None:
-        fingerprints = [self._validate_change(change) for change in changes]
+        creating = set()
+        removing: dict[str, set[str]] = {}
+        states = []
+        for change in changes:
+            parent, _, name = change.path.rpartition("/")
+            if parent in creating:
+                if change.before is not None:
+                    raise ValueError(f"unexpected existing entry: {change.path}")
+                states.append(None)
+            else:
+                states.append(self._validate_change(change, removing.get(change.path)))
+            if change.after is None:
+                removing.setdefault(parent, set()).add(name)
+            elif change.after.data is None:
+                creating.add(change.path)
         applied: list[Change] = []
+        created = {}
         try:
-            for change, fingerprint in zip(changes, fingerprints, strict=True):
-                self._replace_entry(change, fingerprint)
+            for change, state in zip(changes, states, strict=True):
+                if state is None:
+                    state = _ChangeState(created[change.path.rpartition("/")[0]], None)
+                elif change.path in removing:
+                    current = self._validate_change(change)
+                    if (
+                        current.parent != state.parent
+                        or current.entry is None
+                        or state.entry is None
+                        or current.entry[:2] != state.entry[:2]
+                    ):
+                        raise ValueError(
+                            f"workspace directory changed during transaction: {change.path}"
+                        )
+                    state = current
+                identity = self._replace_entry(change, state)
                 applied.append(change)
+                if identity is not None:
+                    created[change.path] = identity
         except (OSError, ValueError):
             self._rollback(applied)
             raise
@@ -843,9 +897,15 @@ class WorkspaceTools:
                 f"workspace transaction was interrupted and could not restore {change.path}"
             ) from exc
 
-    def _commit(self, changes: list[Change]) -> None:
+    def _commit(
+        self,
+        changes: list[Change],
+        prepare: Callable[[list[Change]], list[Change]] | None = None,
+    ) -> None:
         with self._history.locked() as directory, self._write_guard():
             history = self._history.load(directory)
+            if prepare is not None:
+                changes = prepare(changes)
             turn = self._turn.seq if self._turn is not None else None
             next_history = History(
                 [*history.records, Checkpoint(changes, turn)],
@@ -858,6 +918,52 @@ class WorkspaceTools:
                 self._rollback(changes)
                 raise
         self._edited_paths.update(item.path for item in changes)
+
+    def apply_worker_changes(
+        self, changes: tuple[Change, ...], workspace_identity: tuple[int, int]
+    ) -> None:
+        """Apply one reviewed batch using Git file modes and exact base content."""
+        if not self._allow_write:
+            raise ValueError("workspace writes are disabled")
+
+        def prepare(proposed: list[Change]) -> list[Change]:
+            with self._directory([]) as directory:
+                if _identity(os.fstat(directory)) != workspace_identity:
+                    raise ValueError("worker proposal belongs to a different workspace")
+            result = []
+            for change in proposed:
+                before, after = change.before, change.after
+                if before is not None:
+                    parts = path_parts(change.path)
+                    with self._directory(parts[:-1]) as directory:
+                        actual, _ = self._read_entry(directory, parts[-1])
+                    if (
+                        actual is None
+                        or actual.data != before.data
+                        or (actual.mode ^ before.mode) & 0o100
+                    ):
+                        raise ValueError(f"worker proposal base changed: {change.path}")
+                    if after is not None:
+                        mode = actual.mode
+                        if (before.mode ^ after.mode) & 0o100:
+                            mode = (
+                                mode | ((mode & 0o444) >> 2)
+                                if after.mode & 0o100
+                                else mode & ~0o111
+                            )
+                        after = Entry(mode, after.data)
+                    before = actual
+                result.append(Change(change.path, before, after))
+            return result
+
+        if changes:
+            try:
+                with self._lock:
+                    self._commit(list(changes), prepare)
+            except OSError as exc:
+                raise ValueError(
+                    "worker proposal could not access a workspace path"
+                ) from exc
 
     def _changes(self) -> str:
         try:

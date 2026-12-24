@@ -165,6 +165,26 @@ class Journal:
                 usage[key] = usage.get(key, 0) + value
         self._save()
 
+    def reset_context(self) -> None:
+        """Discard the latest request sample when its context becomes stale."""
+        if "context_tokens" not in self.data:
+            return
+        data = {
+            key: value for key, value in self.data.items() if key != "context_tokens"
+        }
+        with self.store.write() as db:
+            lock_chat(db, self.sid, self.generation)
+            run_id = getattr(self, "id", None) or db.scalar(
+                select(_runs.c.id)
+                .where(self.row)
+                .order_by(_runs.c.started.desc())
+                .limit(1)
+            )
+            db.execute(
+                update(_runs).where(self.row, _runs.c.id == run_id).values(data=data)
+            )
+        self.data = data
+
     def checks(self, receipts):
         failures = self.data["failures"]
         for r in receipts:

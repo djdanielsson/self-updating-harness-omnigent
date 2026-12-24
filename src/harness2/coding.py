@@ -11,7 +11,7 @@ from pathlib import Path
 
 from sqlalchemy.engine import make_url
 
-from . import engine
+from . import engine, worker_tools
 from .extensions import Extensions
 from .hooks import HookGate, file_hooks
 from .journal import Journal
@@ -23,6 +23,7 @@ from .runtime import run_agent
 from .sessions import LocalSession
 from .shell import SHELL_TOOLS, ShellManager, validate_shell_call
 from .timeline import workspace_write_guard
+from .worker_pool import WorkerPool
 from .workspace import _WRITES, WorkspaceTools
 
 _READ_ONLY = {
@@ -84,6 +85,10 @@ def attach_image(raw: bytes) -> dict:
 async def console_approval(name, args):
     if not sys.stdin.isatty() or not sys.stderr.isatty():
         return False
+    if name == "merge_worker":
+        args = dict(args)
+        for line in args.pop("diff").split("\n"):
+            print(json.dumps(line, ensure_ascii=True)[1:-1], file=sys.stderr)
     print(f"Allow {name}? {json.dumps(args, ensure_ascii=True)}", file=sys.stderr)
     print("Type yes to allow once: ", end="", file=sys.stderr, flush=True)
     return (await asyncio.to_thread(sys.stdin.readline)).strip() == "yes"
@@ -173,6 +178,7 @@ class CodingTools:
             "H2_REASONING_EFFORT"
         )
         self.delegated = 0
+        self.workers = WorkerPool(self)
 
     async def snapshot(self):
         return await self.files.snapshot()
@@ -226,7 +232,11 @@ class CodingTools:
                     task="string",
                 )
             )
-        return [*schemas, *self.extensions.schemas()]
+        return [
+            *schemas,
+            *worker_tools.schemas(self.workers),
+            *self.extensions.schemas(),
+        ]
 
     async def checks(self, names):
         if not names:
@@ -286,6 +296,8 @@ class CodingTools:
             return await self.shell.call(name, args)
         if name == "delegate" and self.args.subagents:
             return await self._delegate(args)
+        if self.workers.allowance and name in worker_tools.NAMES:
+            return await worker_tools.dispatch(self.workers, name, args)
         if name.startswith("ext_"):
             return await self.extensions.call(name, args)
         if (
@@ -329,6 +341,9 @@ class CodingTools:
         if not prompt.strip():
             raise ValueError("Enter a task.")
         self.delegated = 0
+        self.workers.delegated.clear()
+        self.workers.observed.clear()
+        self.workers.reviewed.clear()
         context = await self.files.instructions(prompt)
         history = self.journal.context(conversation.turns, conversation.through)
         if self.plan.enabled and self.gate.pending:
@@ -365,10 +380,19 @@ class CodingTools:
                     steering=steering,
                     recovery=recovery,
                     auto_rollback=self.args.auto_rollback,
+                    before_finish=(lambda: worker_tools.collect(self.workers))
+                    if self.workers.allowance
+                    else None,
                 )
-            self.journal.finish(result)
-            if result["status"] == "completed":
-                conversation.reload()
-            return result
         finally:
             self.files.end_turn()
+            await self.workers.close(delegated_only=True)
+        if self.workers.delegated:
+            result["workers"] = [
+                worker_tools.report(self.workers.get(key))
+                for key in sorted(self.workers.delegated)
+            ]
+        self.journal.finish(result)
+        if result["status"] == "completed":
+            conversation.reload()
+        return result
