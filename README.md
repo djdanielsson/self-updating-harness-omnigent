@@ -15,7 +15,7 @@ python -m pip install --upgrade .
 h2
 ```
 
-Type `/demo` and press Enter to try the terminal offline. You can also run `h2 demo` directly from your shell. Look for `FAIL  invoice.contract`, a repair, then `PASS  invoice.contract`. A new project session inherits one check and a clean session runs zero. The demo uses scripted model replies. It performs real file edits, check execution, saving and promotion in a temporary Git repository and database. It needs no model credentials and removes its test data.
+Run `h2 doctor` from your shell to check dependencies and model settings. Inside the terminal, type `/demo` and press Enter to try the terminal offline. You can also run `h2 demo` directly from your shell. Look for `FAIL  invoice.contract`, a repair, then `PASS  invoice.contract`. A new project session inherits one check and a clean session runs zero. The demo uses scripted model replies. It performs real file edits, check execution, saving and promotion in a temporary Git repository and database. It needs no model credentials and removes its test data.
 
 ## Run with a model
 
@@ -35,7 +35,15 @@ For interactive coding, start in a disposable checkout with a configured model.
 h2 --project myapp --write --ask --shell --subagents 2 --auto-compact
 ```
 
-Try “Review @README.md and find the test suite. Ask before running it.” Type `allow` to approve an action once or press Enter to deny. The shell has your runner account's permissions. Leave out `--shell` to disable it. Use [the coding guide](docs/coding.md) for permission details, recovery, MCP servers, custom commands, search and language servers.
+Try “Review @README.md and find the test suite. Ask before running it.” Type `allow` to approve an action once or press Enter to deny. The shell has your runner account's permissions. Leave out `--shell` to disable it. Use [the coding guide](docs/coding.md) for planning, recovery and extensions. See [shell permissions](docs/shell.md) before remembering approvals.
+
+### A typical coding session
+
+1. Start with `/plan Trace the invoice workflow and propose tests`. Review the checklist with `/tasks`, then use `/tasks edit 1 Check both invoice consumers`.
+2. Use `/plan off`, then ask the model to implement the plan. Type `@` and part of a filename and press Tab to insert it. Ctrl+O toggles tool output.
+3. Review `/changes` and `/timeline`. Use `/fork review --at 2` to continue from a specific turn, or `/rewind 2` to undo later chat and file-tool changes after confirmation.
+
+[Terminal shortcuts, themes and clipboard](docs/terminal-ui.md) · [Worktrees, forks and rewind](docs/timeline.md) · [Shell jobs and approvals](docs/shell.md)
 
 ### Inside the terminal
 
@@ -60,13 +68,19 @@ Type `/` to open the command list. The arrow keys select a command and Tab compl
 | `/context`, `/image PATH` | Inspect usage or attach a PNG or JPEG to the next message |
 | `/queue TASK`, `/steer MESSAGE` | Schedule a follow-up or correct the active task |
 | `/harness help` | Manage versions, evaluate, import, export, freeze and roll back |
+| `/plan on`, `/plan off`, `/tasks` | Plan with read-only tools and edit a persistent checklist |
+| `/search TEXT`, `/timeline` | Search this project's conversations or inspect turn numbers |
+| `/new --worktree`, `/worktree` | Start an isolated Git checkout or display the active path |
+| `/shell COMMAND`, `/bg COMMAND`, `/jobs`, `/log ID`, `/stop ID` | Use persistent Bash and manage background jobs |
+| `/permissions` | List remembered actions and revoke them |
+| `/provider NAME`, `/fallback MODEL`, `/doctor` | Switch configured endpoints, choose a backup model or diagnose settings |
 | `/help`, `/quit` | Show shortcuts or leave the terminal |
 
 ### Pick up where you left off
 
 Completed prompts and final answers are saved automatically in the [local state database](docs/storage.md#standalone-conversations). Start a second conversation with Ctrl+N, then press Ctrl+R and search for a word from the first prompt. You can quit and resume directly from the shell with `h2 --project myapp --resume first`. Use `h2 sessions myapp` to list saved conversations. The picker also includes unfinished first tasks. Use `/recover` to continue the latest unfinished task. Earlier releases saved only harness drafts, which you can still open by ID.
 
-Switching sessions keeps the same checkout. Use separate worktrees for independent file changes. Launch with `h2 --project myapp --write` to enable editing or `h2 --project myapp --clean --frozen` for a fixed baseline.
+Sessions share the checkout by default. Use `h2 --worktree` for separate Git worktrees, starting from committed HEAD. Launch with `h2 --project myapp --write` to enable editing or `h2 --project myapp --clean --frozen` for a fixed baseline.
 
 ### Compress context
 
@@ -115,4 +129,4 @@ Clean mode leaves the checkout untouched when starting the session. Use separate
 - [Define checks and adaptive policy](docs/rules.md)
 - [Optional MCP compatibility for other agents](docs/companion.md)
 
-For the full local suite install `python -m pip install '.[controller]'` and run `H2_RUN_E2E=1 python -m unittest discover -s tests -v`. This includes a temporary HTTP model endpoint. PostgreSQL tests use a separate disposable database specified by `H2_TEST_DATABASE_URL`. The Omnigent integration test is opt-in as described in the installation guide.
+For the full local suite install `python -m pip install '.[controller]' pexpect` and run `H2_RUN_E2E=1 python -m unittest discover -s tests -v`. This includes a temporary HTTP model endpoint. PostgreSQL tests use a separate disposable database specified by `H2_TEST_DATABASE_URL`. CI runs a separate Omnigent 0.26.0 job on Python 3.12. See the installation guide to run it locally.

@@ -465,8 +465,30 @@ class ProvidersTest(unittest.IsolatedAsyncioTestCase):
 
     async def test_list_models_failures_are_sanitized(self):
         self.responses.append(httpx.Response(500, content=b"private body"))
-        with self.assertRaisesRegex(ProviderError, "^Inference provider returned HTTP 500\\.$"):
+        with self.assertRaisesRegex(
+            ProviderError, "^Inference provider returned HTTP 500\\.$"
+        ):
             await list_models("http://127.0.0.1/v1")
         self.responses.append(httpx.Response(200, json={"models": []}))
-        with self.assertRaisesRegex(ProviderError, "^Inference provider returned an invalid response\\.$"):
+        with self.assertRaisesRegex(
+            ProviderError, "^Inference provider returned an invalid response\\.$"
+        ):
             await list_models("http://127.0.0.1/v1")
+
+    async def test_exhausted_503_is_eligible_for_backup_but_denial_is_not(self):
+        from harness2.routes import Fallback
+
+        self.responses.extend([httpx.Response(503), httpx.Response(403)])
+        fallback = AsyncMock(return_value={"content": "ok"})
+        notices = []
+        for status in (503, 403):
+            route = Fallback(
+                self.model(max_retries=0), fallback, lambda: notices.append("switch")
+            )
+            if status == 503:
+                self.assertEqual(await route([], []), {"content": "ok"})
+            else:
+                with self.assertRaises(ProviderError):
+                    await route([], [])
+        fallback.assert_awaited_once()
+        self.assertEqual(notices, ["switch"])

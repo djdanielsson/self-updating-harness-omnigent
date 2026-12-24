@@ -38,7 +38,7 @@ Alongside `add_rules` and `policy`, a patch can add skills, workflows, or hooks.
 
 A skill supplies advisory text when selected. Its description is optional, and guidance can be up to 1,500 characters. A workflow requires a description and plans its checks in declaration order. Workflows and hooks each accept one to eight catalog check IDs as actions. The operator's catalog supplies the executable and arguments.
 
-Hooks apply before or after `list_files`, `read_file`, `edit_file`, or `create_file`. `when` is optional. If present, it filters the operation paths using the same glob syntax as completion rules. Matching hooks with the same phase and tool combine their checks in first occurrence order. Completion rules continue to plan their own checks at the end of the task.
+Hooks apply before or after `list_files`, `read_file`, `edit_file`, `edit_files`, `create_file`, `move_file`, `delete_file` or `mkdir`. Batch edits also honor single-edit hooks. Moves consider both paths. Omnigent checks matching upstream tools after the tool policy has approved their arguments. The standalone journal records pending checks before dispatch, so recovery verifies unfinished hooks even after a restart. `when` is optional. If present, it filters the operation paths using the same glob syntax as completion rules. Matching hooks with the same phase and tool combine their checks in first occurrence order. Completion rules continue to plan their own checks at the end of the task.
 
 ## Learning budgets
 

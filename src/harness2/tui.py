@@ -9,19 +9,19 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
 from time import monotonic
-from uuid import uuid4
 
+from rich.style import Style
 from rich.syntax import Syntax
 from rich.text import Text
 from sqlalchemy.exc import SQLAlchemyError
 from textual import events
 from textual.app import App, ComposeResult
-from textual.binding import Binding
+from textual.color import Color
 from textual.containers import Horizontal, VerticalScroll
-from textual.widgets import Markdown, Static, TextArea
+from textual.widgets import Collapsible, Markdown, Static, TextArea
 
 from .cli import draft_diff
-from .coding import CodingTools, attach
+from .coding import CodingTools, attach, attach_image
 from .conversation import Conversation
 from .demo import demonstrate
 from .management import manage
@@ -35,9 +35,23 @@ from .models import (
     thinking_options,
 )
 from .provider import ChatModel, ProviderError, list_models
+from .routes import Fallback, auth, profiles
 from .sessions import LocalSession
-from .standalone import bind_session, workspace_settings
+from .standalone import bind_session, model_selection, workspace_settings
 from .store import Store
+from .terminal_commands import COMMANDS, run_command
+from .terminal_ui import (
+    HARNESS_THEME,
+    TerminalSettings,
+    clipboard_image,
+    context_status,
+    file_reference,
+    file_reference_at,
+    match_files,
+    shortcut,
+)
+from .timeline import clear_session, fork_session
+from .worktrees import session_workspace
 
 _COMMANDS = {
     "/help": "List commands and shortcuts",
@@ -59,7 +73,7 @@ _COMMANDS = {
     "/demo": "Run the offline example in a temporary checkout",
     "/changes": "Review file changes made by file tools",
     "/undo": "Undo the last file transaction",
-    "/fork": "[ID]   Branch this chat and harness",
+    **COMMANDS,
     "/rename": "TITLE   Rename the conversation",
     "/retry": "Run the latest prompt again",
     "/recover": "Continue an interrupted task from its tool results",
@@ -72,8 +86,6 @@ _COMMANDS = {
     "/quit": "Close Harness²",
 }
 _CONTROL = re.compile(r"[\x00-\x08\x0b-\x1f\x7f-\x9f]")
-_ACCENT = "#74d8c1"
-_MUTED = "#99a4b2"
 
 
 def _plain(text: str) -> str:
@@ -98,27 +110,88 @@ class Selector:
             "thinking": "Choose a thinking level",
         }[self.kind]
 
-    @property
-    def hint(self) -> str:
-        if self.kind == "session":
-            return "↑ ↓ select   Enter resume   Esc back"
-        return "↑ ↓ select   Enter confirm   Esc cancel"
+
+class ToolResult(Collapsible):
+    """A tool activity row with operator-expandable, plain-text details."""
+
+    def __init__(self, label: str, *, collapsed: bool = True) -> None:
+        self.details = Static("Running…", markup=False, classes="tool-details")
+        super().__init__(
+            self.details,
+            title=Text(_plain(label)),
+            collapsed=collapsed,
+            collapsed_symbol="›",
+            expanded_symbol="⌄",
+            classes="tool-result",
+        )
+
+    def finish(self, label: str, result: str | dict | None, *, ok: bool | None) -> None:
+        prefix = "" if ok is None else ("✓ " if ok else "× ")
+        self.title = Text(_plain(prefix + label))
+        self.set_class(ok is False, "tool-failed")
+        if isinstance(result, str) and result.lstrip().startswith("{"):
+            try:
+                result = json.loads(result)
+            except (ValueError, RecursionError):
+                pass
+        if isinstance(result, dict):
+            multiline = {
+                key: value
+                for key, value in result.items()
+                if isinstance(value, str) and "\n" in value
+            }
+            fields = {
+                key: value for key, value in result.items() if key not in multiline
+            }
+            sections = (
+                [json.dumps(fields, ensure_ascii=False, indent=2)] if fields else []
+            )
+            sections.extend(f"{key}\n{value}" for key, value in multiline.items())
+            result = "\n\n".join(sections)
+        self.details.update(
+            _plain(str(result)) if result is not None else _plain(label)
+        )
 
 
 class Composer(TextArea):
     """Compose a message. A pasted block stays editable until submitted."""
 
+    BINDINGS = (shortcut("paste_image"),)
+
+    async def action_paste_image(self) -> None:
+        app = self.app
+        if app.selector is not None or app.approval is not None:
+            self.action_paste()
+            return
+        try:
+            raw = await clipboard_image()
+            if raw is None:
+                self.action_paste()
+                return
+            app.attachment = attach_image(raw)
+        except ValueError as error:
+            app.line(str(error), "warning message")
+            return
+        app.line("Clipboard image attached for next prompt.")
+        app.refresh_status()
+
     def on_key(self, event: events.Key) -> None:
         key = event.key
         app = self.app
-        if key == "enter":
+        # Keep editing keys on the composer's event queue. Priority bindings
+        # can overtake earlier characters delivered in the same terminal read.
+        if key in app.settings.keys("submit"):
             app.submit()
-        elif key in {"ctrl+j", "shift+enter", "alt+enter"}:
-            self.insert("\n")
+        elif key in app.settings.keys("newline"):
+            self.replace("\n", *self.selection, maintain_selection_offset=False)
+        elif (
+            key in app.settings.keys("complete")
+            and app.choices
+            and app.selector is None
+        ):
+            app.complete()
         elif key in {"up", "down"} and app.choices:
             app.choose(-1 if key == "up" else 1)
-        elif key == "tab" and app.choices:
-            app.complete()
         elif key in {"up", "down"} and "\n" not in self.text:
             app.recall(-1 if key == "up" else 1)
         else:
@@ -133,53 +206,73 @@ class HarnessApp(App):
     ENABLE_COMMAND_PALETTE = False
     TITLE = "Harness²"
     BINDINGS = (
-        Binding("ctrl+c,escape", "interrupt", priority=True),
-        Binding("ctrl+d", "close", priority=True),
-        Binding("ctrl+r", "sessions", priority=True),
-        Binding("ctrl+n", "new", priority=True),
-        Binding("pageup", "scroll(-1)", priority=True),
-        Binding("pagedown", "scroll(1)", priority=True),
-        Binding("ctrl+end", "latest", priority=True),
+        shortcut("interrupt"),
+        shortcut("close"),
+        shortcut("sessions"),
+        shortcut("new"),
+        shortcut("page_up", "scroll(-1)"),
+        shortcut("page_down", "scroll(1)"),
+        shortcut("latest"),
+        shortcut("toggle_tools"),
     )
     CSS = """
-    Screen { background: #16191e; color: #e2e6eb; }
+    Screen { background: $background; color: $foreground; }
     #bar { height: 1; margin: 1 2 0 2; }
     #name { width: 1fr; height: 1; }
-    #pin { width: auto; max-width: 50%; color: #adbac9; height: 1; }
-    #chat { padding: 0 2 1 2; scrollbar-size: 1 1; scrollbar-color: #546271;
-            scrollbar-background: #16191e; }
+    #pin { width: auto; max-width: 50%; color: $text-muted; height: 1; }
+    #chat { padding: 0 2 1 2; scrollbar-size: 1 1; }
     #chat > Static { height: auto; }
     .message { margin-top: 1; }
-    .user { background: #202a31; color: #e0f5ee; padding: 0 1; border-left: thick #74d8c1; }
-    .note { color: #a4adbb; }
-    .warning { color: #f4be74; }
-    .error { color: #ff928c; }
-    .success { color: #74d8c1; }
-    .tool { color: #aab7c6; padding-left: 1; }
-    .preview { color: #bac4d0; }
-    Markdown { background: transparent; padding: 0; margin: 1 0 0 0; color: #e2e6eb; }
-    Markdown MarkdownFence { background: #20262f; margin: 0; padding: 0 1; }
-    Markdown MarkdownH1, Markdown MarkdownH2 { border: none; padding: 0; color: #74d8c1; }
-    #choices { margin: 0 2; padding: 0 1; height: auto; max-height: 40%;
-               background: #20272e; }
-    #activity { height: 1; padding: 0 2; color: #74d8c1; }
-    #entry { margin: 0 1; height: auto; border-top: solid #46736e;
-             border-bottom: solid #34434a; }
-    #chevron { width: 3; height: 1; text-align: center; color: #74d8c1; text-style: bold; }
+    .user { background: $panel; color: $foreground; padding: 0 1; border-left: thick $primary; }
+    .note, .preview { color: $text-muted; }
+    .warning { color: $warning; }
+    .error { color: $error; }
+    .success { color: $success; }
+    .tool-result { background: transparent; border: none; padding: 0; }
+    .tool-result > Contents { padding: 0 1 0 3; background: $surface; }
+    .tool-result CollapsibleTitle { color: $text-muted; }
+    .tool-result.tool-failed CollapsibleTitle { color: $error; }
+    .tool-details { height: auto; }
+    Markdown { background: transparent; padding: 0; margin: 1 0 0 0; color: $foreground; }
+    Markdown MarkdownFence { background: $surface; margin: 0; padding: 0 1; }
+    Markdown MarkdownH1, Markdown MarkdownH2 { border: none; padding: 0; color: $primary; }
+    #choices { margin: 0 2; padding: 0 1; height: auto; max-height: 40%; background: $surface; }
+    #activity-bar { margin: 0 2; height: 1; }
+    #activity { height: 1; width: 1fr; color: $primary; }
+    #entry { margin: 0 1; height: auto; border-top: solid $primary 45%;
+             border-bottom: solid $primary 25%; }
+    #chevron { width: 3; height: 1; text-align: center; color: $primary; text-style: bold; }
     #prompt { height: auto; min-height: 1; max-height: 6; padding: 0; border: none;
-              scrollbar-size: 1 1; background: transparent; color: #f6f7fa; }
+              scrollbar-size: 1 1; background: transparent; color: $foreground; }
     #prompt:focus { border: none; }
-    #prompt .text-area--placeholder { color: #8b95a4; }
-    #footer { margin: 0 2; height: 1; color: #99a4b2; }
+    #prompt .text-area--placeholder { color: $text-muted; }
+    #footer { margin: 0 2; height: 1; color: $text-muted; }
     #model { width: 1fr; height: 1; }
-    #hints { width: auto; height: 1; }
+    #hints, #usage { width: auto; height: 1; color: $text-muted; }
     """
 
     def __init__(self, args: argparse.Namespace, store: Store):
         super().__init__()
+        self.settings = TerminalSettings.load()
+        self.register_theme(HARNESS_THEME)
+        self.theme = self.settings.theme
+        self.set_keymap(
+            {
+                key: combo
+                for key, combo in self.settings.shortcuts.items()
+                if key not in {"submit", "newline", "complete"}
+            }
+        )
         self.args = args
         self.store = store
         self.workspace, self.catalog, self.project = workspace_settings(args)
+        self.root_workspace = self.workspace
+        self.profiles = profiles(args.profiles, self.root_workspace)
+        self.profile = None
+        self.route_name = "default"
+        self.backup = None
+        self.initial_url = args.base_url
+        self.session_routes = {}
         self.model_id = args.model or os.getenv("H2_MODEL")
         self.reasoning_effort = getattr(args, "reasoning_effort", None) or os.getenv(
             "H2_REASONING_EFFORT"
@@ -190,6 +283,8 @@ class HarnessApp(App):
         self.unsent = ""
         self.choices: list[str] = []
         self.choice = 0
+        self.file_completion: tuple[int, int, int] | None = None
+        self.completion_paths: list[str] | None = None
         self.job: asyncio.Task | None = None
         self.preview: Static | None = None
         self.partial = ""
@@ -199,6 +294,7 @@ class HarnessApp(App):
         self.corrections = []
         self.approval = None
         self.tool_rows = {}
+        self.expand_tools = False
         self._bind(args)
         self.attachment = attach(args.image) if args.image else None
 
@@ -207,9 +303,23 @@ class HarnessApp(App):
             options, self.store, self.project, sorted(self.catalog)
         )
         session = LocalSession(self.store, grant)
-        tools = CodingTools(
-            self.args, self.store, grant, self.workspace, self.catalog, self.approve
+        workspace = session_workspace(
+            self.store,
+            grant["session_id"],
+            self.root_workspace,
+            enabled=options.worktree and not options.resume,
+            start_from=self.workspace
+            if hasattr(self, "tools") and options.worktree
+            else None,
         )
+        tools = CodingTools(
+            self.args, self.store, grant, workspace, self.catalog, self.approve
+        )
+        self.workspace = workspace
+        self.bash_id = None
+        self.live_output = {}
+        self.completion_paths = None
+        tools.shell.on_event = self.shell_output
         self.attachment = None
         snapshot = session.inspect()
         head = self.store.head(self.project)
@@ -237,12 +347,19 @@ class HarnessApp(App):
 
     def _sync_model(self) -> None:
         """Keep subagents and compaction on the model chosen for this session."""
+        self.tools.model_factory = lambda: self.make_model(self.model_id, stream=False)
         self.tools.model_id = self.model_id
         self.tools.reasoning_effort = self.reasoning_effort
 
     @property
     def history(self) -> list[dict]:
         return self.conversation.history
+
+    @property
+    def accent_style(self) -> Style:
+        return Style(
+            color=Color.parse(self.current_theme.primary).rich_color, bold=True
+        )
 
     def compose(self) -> ComposeResult:
         folder = str(self.workspace)
@@ -251,24 +368,27 @@ class HarnessApp(App):
         with Horizontal(id="bar"):
             yield Static(
                 Text.assemble(
-                    ("Harness²  ", f"bold {_ACCENT}"), (_plain(folder), _MUTED)
+                    ("Harness²  ", self.accent_style),
+                    (_plain(folder), "dim"),
                 ),
                 id="name",
             )
             yield Static(id="pin", markup=False)
         yield VerticalScroll(id="chat", can_focus=False)
         yield Static(id="choices", markup=False)
-        yield Static(id="activity", markup=False)
+        with Horizontal(id="activity-bar"):
+            yield Static(id="activity", markup=False)
+            yield Static(id="hints", markup=False)
         with Horizontal(id="entry"):
             yield Static("›", id="chevron")
             yield Composer(
                 id="prompt",
                 highlight_cursor_line=False,
-                placeholder="Ask about this codebase or type / for commands",
+                placeholder="Ask about this codebase · @ files · / commands",
             )
         with Horizontal(id="footer"):
             yield Static(id="model", markup=False)
-            yield Static(id="hints", markup=False)
+            yield Static(id="usage", markup=False)
 
     def on_mount(self) -> None:
         self.chat = self.query_one("#chat", VerticalScroll)
@@ -280,6 +400,8 @@ class HarnessApp(App):
         self.refresh_status()
         self.set_interval(0.12, self.tick)
         self.restore_chat()
+        if self.settings.warning:
+            self.line(self.settings.warning, "warning message")
         if not self.model_id or not self.args.base_url:
             self.line(
                 "Try /demo offline. For live chat, launch with H2_BASE_URL and H2_MODEL set.",
@@ -287,7 +409,8 @@ class HarnessApp(App):
             )
         elif not self.conversation.count:
             self.line(
-                "Type a task to begin. Ctrl+R resumes a session. Ctrl+N starts a new one.",
+                f"{self.settings.key_label('sessions')} resumes a session. "
+                f"{self.settings.key_label('new')} starts a new one.",
                 "note",
             )
 
@@ -350,28 +473,45 @@ class HarnessApp(App):
         if s["frozen"]:
             pin += " · frozen"
         access = "write" if self.args.write else "read only"
-        if self.args.shell:
+        if self.tools.plan.enabled:
+            access = "plan · read only"
+        if self.args.shell and not self.tools.plan.enabled:
             access += " + shell"
         if self.attachment:
             access += " · image"
         self.query_one("#pin", Static).update(_plain(f"{pin}  ·  {access}"))
         label = self.model_id or "No model configured"
+        if self.profile:
+            label = f"{self.route_name} · {label}"
         if self.reasoning_effort:
             label += f"  ·  thinking {self.reasoning_effort}"
         self.query_one("#model", Static).update(_plain(label))
+        self.query_one("#usage", Static).update(
+            context_status(
+                self.tools.journal.data,
+                self.model_id,
+                self.history,
+                self.conversation.summary,
+            )
+        )
         self._hints()
 
     def _hints(self) -> None:
+        send = self.settings.key_label("submit")
+        cancel = self.settings.key_label("interrupt", all_keys=True)
         if self.selector is not None:
-            hint = self.selector.hint
+            action = "resume" if self.selector.kind == "session" else "confirm"
+            hint = f"↑ ↓ select   {send} {action}   {cancel} cancel"
         elif self.approval is not None:
-            hint = "allow + Enter or Enter to deny"
+            hint = f"allow + {send} or {send} to deny"
+        elif self.file_completion is not None and self.choices:
+            hint = f"↑ ↓ select   {self.settings.key_label('complete')} insert path"
         elif self.job:
-            hint = "/steer   Enter queue   Esc stop"
+            hint = f"/steer   {send} queue   {cancel} stop"
         elif self.size.width < 66:
             hint = "/ help"
         else:
-            hint = "Enter send   Ctrl+J newline   / commands"
+            hint = f"{send} send   {self.settings.key_label('newline')} newline   / commands"
         self.query_one("#hints", Static).update(hint)
 
     def on_resize(self) -> None:
@@ -392,7 +532,18 @@ class HarnessApp(App):
             )
 
     def on_text_area_changed(self, event: TextArea.Changed) -> None:
-        value = event.text_area.text
+        self.update_choices(event.text_area)
+
+    def on_text_area_selection_changed(self, event: TextArea.SelectionChanged) -> None:
+        if self.selector is None and not event.text_area.text.startswith("/"):
+            self.update_choices(event.text_area)
+
+    def update_choices(self, editor: TextArea) -> None:
+        if not hasattr(self, "menu"):
+            return
+        value = editor.text
+        previous = self.file_completion
+        self.file_completion = None
         if self.selector is not None:
             query = value.casefold()
             matches = [
@@ -402,16 +553,27 @@ class HarnessApp(App):
                 or query
                 in self.selector.sessions.get(option, {}).get("title", "").casefold()
             ]
+        elif value.startswith("/"):
+            matches = [c for c in _COMMANDS if c.startswith(value)]
         else:
-            matches = (
-                [c for c in _COMMANDS if c.startswith(value)]
-                if value.startswith("/")
-                else []
-            )
-        if self.choices != matches:
+            matches = []
+            if self.approval is None and editor.selection.is_empty:
+                row, column = editor.cursor_location
+                if reference := file_reference_at(
+                    editor.document.get_line(row), column
+                ):
+                    start, end, query = reference
+                    self.file_completion = row, start, end
+                    if self.completion_paths is None:
+                        self.completion_paths = self.tools.files.completion_files()
+                    matches = match_files(self.completion_paths, query)
+        if self.file_completion is None:
+            self.completion_paths = None
+        if self.choices != matches or bool(previous) != bool(self.file_completion):
             self.choices = matches
             self.choice = 0
             self.choose(0)
+            self._hints()
 
     def choose(self, step: int) -> None:
         self.menu.display = bool(self.choices) or self.selector is not None
@@ -427,6 +589,7 @@ class HarnessApp(App):
                 count = max(1, min(10, self.size.height // 2))
         start = max(0, self.choice - count + 1)
         rows = Text()
+        accent = self.accent_style
         for index, command in enumerate(self.choices[start : start + count], start):
             if index > start:
                 rows.append("\n")
@@ -437,11 +600,11 @@ class HarnessApp(App):
                 title = _plain(row["title"])
                 rows.append(
                     ("› " if selected else "  ") + title,
-                    style=f"bold {_ACCENT}" if selected else "default",
+                    style=accent if selected else "default",
                 )
                 rows.append(
                     f"\n  {date} · {row['count']} turns · {command} · {row['version']}",
-                    style=_MUTED,
+                    style="dim",
                 )
                 continue
             if self.selector is not None:
@@ -454,15 +617,21 @@ class HarnessApp(App):
                 )
                 rows.append(
                     ("› " if selected else "  ") + command.ljust(14),
-                    style=f"bold {_ACCENT}" if selected else "default",
+                    style=accent if selected else "default",
                 )
-                rows.append(("  ·  " + note) if note else "", style=_MUTED)
+                rows.append(("  ·  " + note) if note else "", style="dim")
+                continue
+            if self.file_completion is not None:
+                rows.append(
+                    ("› " if selected else "  ") + _plain(command),
+                    style=accent if selected else "dim",
+                )
                 continue
             rows.append(
                 ("› " if selected else "  ") + command.ljust(12),
-                style=f"bold {_ACCENT}" if selected else _MUTED,
+                style=accent if selected else "dim",
             )
-            rows.append(_COMMANDS[command], style="bold" if selected else _MUTED)
+            rows.append(_COMMANDS[command], style="bold" if selected else "dim")
         rows.no_wrap = True
         rows.overflow = "ellipsis"
         self.menu.update(rows)
@@ -472,9 +641,24 @@ class HarnessApp(App):
         self.editor.move_cursor(self.editor.document.end)
 
     def complete(self) -> None:
-        if self.selector is not None:
+        if self.selector is not None or not self.choices:
             return
-        self.enter_text(self.choices[self.choice] + " ")
+        choice = self.choices[self.choice]
+        if self.file_completion is None:
+            self.enter_text(choice + " ")
+            return
+        row, start, end = self.file_completion
+        reference = file_reference(choice)
+        if reference is None:
+            return
+        suffix = self.editor.document.get_line(row)[end:]
+        if not suffix:
+            reference += " "
+        self.editor.replace(
+            reference, (row, start), (row, end), maintain_selection_offset=False
+        )
+        if suffix.startswith(" "):
+            self.editor.move_cursor((row, start + len(reference) + 1))
 
     def recall(self, step: int) -> None:
         if self.position == len(self.prompts):
@@ -493,6 +677,27 @@ class HarnessApp(App):
 
     def action_latest(self) -> None:
         self.chat.anchor()
+
+    def action_toggle_tools(self) -> None:
+        self.expand_tools = not self.expand_tools
+        for row in self.chat.query(ToolResult):
+            row.collapsed = not self.expand_tools
+
+    def tool_row(self, label: str) -> ToolResult:
+        row = ToolResult(label, collapsed=not self.expand_tools)
+        self.chat.mount(row)
+        return row
+
+    def show_tool_results(self) -> None:
+        records = self.tools.journal.data.get("tools", [])
+        if not records:
+            self.line("No tool calls yet.")
+            return
+        for record in records:
+            label = record["call"]["function"]["name"]
+            row = self.tool_row(label)
+            result = record["result"] or "Outcome unknown"
+            row.finish(label, result, ok=None)
 
     def action_sessions(self) -> None:
         if self.job or self.selector is not None:
@@ -551,7 +756,29 @@ class HarnessApp(App):
 
     @property
     def provider(self) -> str:
-        return os.environ.get("H2_PROVIDER", "chat")
+        return (
+            self.profile["provider"]
+            if self.profile
+            else os.environ.get("H2_PROVIDER", "chat")
+        )
+
+    def switch_provider(self, name):
+        if name != "default" and name not in self.profiles:
+            raise ValueError("Unknown profile. Use /provider to list named profiles.")
+        profile = self.profiles.get(name)
+        url = profile["base_url"] if profile else self.initial_url
+        model = (
+            profile["model"] if profile else self.args.model or os.getenv("H2_MODEL")
+        )
+        if not url or not model:
+            raise ValueError("Configure the profile endpoint and model first.")
+        ChatModel(base_url=url, model=model, **auth(profile))
+        self.args.base_url = url
+        self.profile, self.route_name = profile, name
+        self.reasoning_effort = self.backup = None
+        self.model_id = model
+        self._sync_model()
+        self.refresh_status()
 
     def apply_model(self, model_id: str, thinking: str = DEFAULT_THINKING) -> None:
         """Validate and use a model and thinking level for this session."""
@@ -569,7 +796,10 @@ class HarnessApp(App):
         self.model_id = model_id
         self.reasoning_effort = effort
         self._sync_model()
-        self.store.set_model_settings(self.snapshot["session_id"], model_id, effort)
+        if self.backup == model_id:
+            self.backup = None
+        if not self.profile:
+            self.store.set_model_settings(self.snapshot["session_id"], model_id, effort)
         self.line(
             f"Model  {model_id}  ·  thinking {effort or DEFAULT_THINKING}",
             "success message",
@@ -584,8 +814,11 @@ class HarnessApp(App):
         try:
             discovered = await list_models(
                 self.args.base_url,
-                api_key=os.getenv("H2_API_KEY"),
-                provider=self.provider,
+                **(
+                    auth(self.profile)
+                    if self.profile
+                    else dict(auth(None), provider=self.provider)
+                ),
             )
         except (ProviderError, ValueError):
             discovered = []
@@ -612,7 +845,12 @@ class HarnessApp(App):
         prompt = self.editor.text.strip()
         if self.approval is not None:
             if not self.approval.done():
-                self.approval.set_result(prompt == "allow")
+                if prompt == "allow":
+                    self.approval.set_result(True)
+                elif self.scoped_prompt and prompt in {"session", "project"}:
+                    self.approval.set_result(prompt)
+                else:
+                    self.approval.set_result(False)
             self.enter_text("")
             return
         if self.selector is not None:
@@ -669,11 +907,19 @@ class HarnessApp(App):
         previous = self.editor.text
         self.enter_text("")
         self.activity = "Awaiting approval"
+        self.scoped_prompt = self.tools.rememberable(name)
+        choices = "Type allow for one use"
+        if self.scoped_prompt:
+            choices += ", session for this exact action in this session"
+            if self.tools.policy.project_available:
+                choices += ", or project for this checkout"
         self.approval = asyncio.get_running_loop().create_future()
         self.line(
-            f"Allow {name} once?\n"
+            f"Allow {name}?\n"
             + json.dumps(args, ensure_ascii=True)
-            + "\nType allow to approve. Enter denies.",
+            + "\n"
+            + choices
+            + f". {self.settings.key_label('submit')} denies.",
             "warning message",
         )
         self.chat.anchor()
@@ -702,11 +948,64 @@ class HarnessApp(App):
         self.corrections.clear()
         return message
 
-    async def branch(self, name, *, frozen=False):
-        grant = self.store.fork_chat(self.snapshot["session_id"], name, frozen=frozen)
-        self._bind(self.args, grant)
+    async def switch_session(self, options, grant=None):
+        old_shell = self.tools.shell
+        self.session_routes[self.snapshot["session_id"]] = (
+            self.route_name,
+            self.model_id,
+            self.reasoning_effort,
+            self.backup,
+        )
+        self._bind(options, grant)
+        if options.resume:
+            route = self.session_routes.get(options.resume)
+            if route:
+                self.route_name, self.model_id, self.reasoning_effort, self.backup = (
+                    route
+                )
+                self.profile = self.profiles.get(self.route_name)
+                self.args.base_url = (
+                    self.profile["base_url"] if self.profile else self.initial_url
+                )
+            else:
+                self.profile = None
+                self.route_name = "default"
+                self.args.base_url = self.initial_url
+                self.backup = None
+                self.model_id, self.reasoning_effort = model_selection(
+                    options, self.store, self.snapshot
+                )
+        else:
+            self.backup = None
+        self._sync_model()
+        old_shell.on_event = None
+        await old_shell.close()
+        self.query_one("#name", Static).update(
+            Text("Harness²  " + _plain(str(self.workspace)))
+        )
         await self.chat.remove_children()
         self.restore_chat()
+
+    async def branch(self, name, *, frozen=False, through=None, options=None):
+        if self.tools.gate.pending:
+            raise ValueError("Resolve pending checks before forking this session.")
+        grant = fork_session(
+            self.store, self.tools.journal, name, frozen=frozen, through=through
+        )
+        if options is None:
+            options = argparse.Namespace(**vars(self.args))
+            options.worktree = self.workspace != self.root_workspace or options.worktree
+        options.resume = None
+        await self.switch_session(options, grant)
+
+    def shell_output(self, event):
+        key = event["id"]
+        if key not in self.live_output:
+            self.live_output[key] = (self.line("", "note message"), "")
+        row, tail = self.live_output[key]
+        tail = (tail + _plain(event["output"]))[-8192:]
+        self.live_output[key] = (row, tail)
+        row.update(Text(f"Shell {key}\n" + tail))
 
     def finished(self, task: asyncio.Task) -> None:
         self.job = None
@@ -718,6 +1017,9 @@ class HarnessApp(App):
             self.enter_text("\n".join(filter(None, pending)))
             self.queue.clear()
             self.corrections.clear()
+        for rows in self.tool_rows.values():
+            for row in rows:
+                row.finish("Tool interrupted", "Outcome unknown", ok=False)
         self.tool_rows.clear()
         self.query_one("#activity", Static).update("")
         if task.cancelled():
@@ -740,6 +1042,8 @@ class HarnessApp(App):
         if self.job:
             self.job.cancel()
             await asyncio.gather(self.job, return_exceptions=True)
+        self.tools.shell.on_event = None
+        await self.tools.shell.close()
 
     async def _handle(self, prompt: str) -> None:
         if prompt.startswith("/"):
@@ -794,7 +1098,17 @@ class HarnessApp(App):
         )
 
     def make_model(self, model_id: str, *, stream: bool = True) -> ChatModel:
-        return self._make_model(model_id, self.reasoning_effort, stream=stream)
+        primary = self._make_model(model_id, self.reasoning_effort, stream=stream)
+        if not self.backup or self.backup == model_id:
+            return primary
+        backup = self.backup
+        return Fallback(
+            primary,
+            self._make_model(backup, None, stream=stream),
+            lambda: self.line(
+                f"Switched to fallback {backup} for this task.", "warning message"
+            ),
+        )
 
     def _make_model(
         self, model_id: str, effort: str | None, *, stream: bool = True
@@ -802,7 +1116,7 @@ class HarnessApp(App):
         return ChatModel(
             base_url=self.args.base_url,
             model=model_id,
-            api_key=os.getenv("H2_API_KEY"),
+            **auth(self.profile),
             reasoning_effort=effort,
             on_delta=self.delta if stream and not self.args.no_stream else None,
         )
@@ -824,13 +1138,14 @@ class HarnessApp(App):
         kind = event["type"]
         if kind == "request":
             self.activity = f"Thinking · turn {event['turn']}"
+        elif kind == "usage":
+            self.refresh_status()
         elif kind == "tool":
             self.drop_preview()
             self.activity = event["name"]
-            label = event["name"] + "  " + event.get("path", "")
-            self.tool_rows.setdefault((event["name"], event.get("path")), []).append(
-                self.line("· " + label, "tool")
-            )
+            key = event.get("call_id") or (event["name"], event.get("path"))
+            label = (event["name"] + "  " + event.get("path", "")).rstrip()
+            self.tool_rows.setdefault(key, []).append(self.tool_row(label))
         elif kind == "tool_result":
             ok = event["ok"]
             label = event.get("summary") or event["name"]
@@ -840,19 +1155,16 @@ class HarnessApp(App):
                 label += "  ·  " + error
             if ok and event["name"] in {"propose_patch", "revert"}:
                 label += "  ·  /diff to review"
-            pending_rows = self.tool_rows.get((event["name"], event.get("path")), [])
-            row = pending_rows.pop(0) if pending_rows else self.line("", "tool")
-            row.update(
-                Text(
-                    _plain(("✓ " if ok else "× ") + label),
-                    style=_MUTED if ok else "#ff928c",
-                )
-            )
+            key = event.get("call_id") or (event["name"], event.get("path"))
+            pending_rows = self.tool_rows.get(key, [])
+            row = pending_rows.pop(0) if pending_rows else self.tool_row(label)
+            row.finish(label, event.get("result"), ok=ok)
         elif kind == "steering":
             self.drop_preview()
         elif kind == "diagnostics":
             for item in event["items"]:
-                self.line(item["output"][-4096:], "note")
+                label = item["check"] + " output"
+                self.tool_row(label).finish(label, item["output"][-4096:], ok=None)
         elif kind == "rollback":
             self.line(
                 "Reverted failing harness patch. Completion remains blocked.",
@@ -868,13 +1180,15 @@ class HarnessApp(App):
             self.drop_preview()
         elif kind == "repair":
             self.line("Repairing after failed checks", "warning")
-        for item in event.get("receipts", []):
+        for item in event.get("receipts", []) if kind != "tool_result" else ():
             self.line(
                 ("✓ " if item["ok"] else "× ") + item["name"],
                 "success" if item["ok"] else "error",
             )
 
     async def command(self, name: str, value: str) -> None:
+        if name in COMMANDS:
+            return await run_command(self, name, value)
         if name not in _COMMANDS:
             raise ValueError("Unknown command. Type /help to see the list.")
         if name in {"/save", "/promote"} and not value:
@@ -919,8 +1233,6 @@ class HarnessApp(App):
                     )
                 else:
                     self.line("No tracked changes.")
-            case "/fork":
-                await self.branch(value or uuid4().hex)
             case "/rename":
                 self.store.rename_chat(
                     s["session_id"], self.conversation.generation, value
@@ -953,16 +1265,7 @@ class HarnessApp(App):
                     else "Attachment cleared."
                 )
             case "/tools":
-                records = self.tools.journal.data.get("tools", [])
-                self.line(
-                    "\n".join(
-                        r["call"]["function"]["name"]
-                        + "  "
-                        + (r["result"] or "Outcome unknown")[:512]
-                        for r in records
-                    )
-                    or "No tool calls yet."
-                )
+                self.show_tool_results()
             case "/retry" | "/recover":
                 j = self.tools.journal
                 prompt = j.data.get("prompt")
@@ -972,7 +1275,8 @@ class HarnessApp(App):
             case "/help":
                 self.line(
                     "\n".join(f"{cmd:12}{desc}" for cmd, desc in _COMMANDS.items())
-                    + "\n\n↑ ↓ history or selection   Tab complete   Ctrl+J newline\nPgUp PgDn scroll   Ctrl+End latest   Ctrl+N new   Ctrl+R resume   Esc cancel   Ctrl+D exit"
+                    + "\n\n"
+                    + self.settings.help_shortcuts()
                 )
             case "/sessions" | "/resume" if not value:
                 self.open_sessions()
@@ -985,8 +1289,12 @@ class HarnessApp(App):
             case "/older":
                 await self.older()
             case "/clear":
-                self.tools.journal.clear()
-                self.conversation.clear()
+                if self.tools.shell.active:
+                    raise ValueError("Stop running jobs before clearing.")
+                await clear_session(self.store, self.tools.journal, self.tools.files)
+                self.conversation.reload()
+                self.tools.plan.save([], enabled=False)
+                self.live_output.clear()
                 self.earliest = 1
                 self.prompts.clear()
                 self.unsent = ""
@@ -1076,6 +1384,11 @@ class HarnessApp(App):
             case "/clean" | "/new" | "/resume":
                 options = argparse.Namespace(**vars(self.args))
                 options.session = None
+                if name == "/new" and (
+                    value == "--worktree" or value.startswith("--worktree ")
+                ):
+                    options.worktree = True
+                    value = value[len("--worktree") :].strip()
                 options.clean = name == "/clean"
                 options.version = value if name == "/new" and value else None
                 options.resume = value if name == "/resume" else None
@@ -1085,6 +1398,4 @@ class HarnessApp(App):
                 if name == "/new" and value.startswith("--session "):
                     options.session = value.removeprefix("--session ").strip()
                     options.version = None
-                self._bind(options)
-                await self.chat.remove_children()
-                self.restore_chat()
+                await self.switch_session(options)

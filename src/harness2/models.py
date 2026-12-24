@@ -108,7 +108,7 @@ def _configured_levels(raw: str | None, model_id: str) -> frozenset[str] | None:
     elif isinstance(value, dict):
         selected = value.get(model_id, value.get("*"))
     else:
-        raise ValueError("H2_MODEL_EFFORTS must be a list or an object")
+        raise ValueError("H2_MODEL_EFFORTS must be a list or an object")  # noqa: TRY004 - malformed environment value
     if selected is None:
         return None
     if not isinstance(selected, list) or not all(
@@ -117,12 +117,17 @@ def _configured_levels(raw: str | None, model_id: str) -> frozenset[str] | None:
         raise ValueError("H2_MODEL_EFFORTS levels must be strings")
     unknown = sorted(set(selected) - set(REASONING_EFFORTS))
     if unknown:
-        raise ValueError(f"Unsupported thinking level in H2_MODEL_EFFORTS: {unknown[0]}")
+        raise ValueError(
+            f"Unsupported thinking level in H2_MODEL_EFFORTS: {unknown[0]}"
+        )
     return frozenset(selected)
 
 
 def thinking_levels(
-    model_id: str, provider: str | None = None, *, environ: Mapping[str, str] | None = None
+    model_id: str,
+    provider: str | None = None,
+    *,
+    environ: Mapping[str, str] | None = None,
 ) -> tuple[str, ...]:
     """Levels the harness forwards for this provider, optionally narrowed per model.
 

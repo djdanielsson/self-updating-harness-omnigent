@@ -5,6 +5,7 @@ import base64
 import json
 import os
 import sys
+from contextlib import nullcontext
 from hashlib import sha256
 from pathlib import Path
 
@@ -14,10 +15,14 @@ from . import engine
 from .extensions import Extensions
 from .hooks import HookGate, file_hooks
 from .journal import Journal
-from .process import cancellable, execute
+from .permissions import PermissionPolicy
+from .planning import Plan
+from .process import cancellable
 from .provider import ChatModel
 from .runtime import run_agent
 from .sessions import LocalSession
+from .shell import SHELL_TOOLS, ShellManager, validate_shell_call
+from .timeline import workspace_write_guard
 from .workspace import _WRITES, WorkspaceTools
 
 _READ_ONLY = {
@@ -29,6 +34,7 @@ _READ_ONLY = {
     "git_status",
     "git_diff",
 }
+MAX_IMAGE_BYTES = 4 * 1024 * 1024
 
 
 def function(name, description, **params):
@@ -53,7 +59,11 @@ def attach(path):
     if not path.is_file():
         raise ValueError("Choose a regular image file.")
     with path.open("rb") as stream:
-        raw = stream.read(4 * 1024 * 1024 + 1)
+        return attach_image(stream.read(MAX_IMAGE_BYTES + 1))
+
+
+def attach_image(raw: bytes) -> dict:
+    """Validate and encode an operator-selected file or clipboard image."""
     mime = next(
         (
             mime
@@ -65,7 +75,7 @@ def attach(path):
         ),
         None,
     )
-    if not mime or len(raw) > 4 * 1024 * 1024:
+    if not mime or len(raw) > MAX_IMAGE_BYTES:
         raise ValueError("Attach a PNG or JPEG up to 4 MiB.")
     uri = f"data:image/{mime};base64," + base64.b64encode(raw).decode("ascii")
     return {"type": "image_url", "image_url": {"url": uri}}
@@ -138,6 +148,7 @@ class CodingTools:
     def __init__(
         self, args, store, grant, workspace, catalog, approve=console_approval
     ):
+        self.show_details = approve is not console_approval
         self.args = args
         self.approve = approve
         self.workspace = workspace
@@ -147,12 +158,15 @@ class CodingTools:
             catalog=catalog,
             session=LocalSession(store, grant),
             allow_write=args.write,
-            checkpoint_dir=checkpoint_directory(workspace, grant["session_id"])
-            if args.write
-            else None,
+            checkpoint_dir=checkpoint_directory(workspace, grant["session_id"]),
+            write_guard=lambda: workspace_write_guard(store, grant),
         )
         self.journal = Journal(store, grant)
-        self.extensions = Extensions(args.extensions, workspace, approve)
+        self.policy = PermissionPolicy(workspace)
+        self.shell = ShellManager(workspace)
+        self.plan = Plan(store, grant)
+        self.model_factory = None
+        self.extensions = Extensions(args.extensions, workspace, self.request)
         self.gate = HookGate(self.journal.pending_hooks, self.journal.save_hooks)
         self.model_id = args.model or os.getenv("H2_MODEL")
         self.reasoning_effort = getattr(args, "reasoning_effort", None) or os.getenv(
@@ -163,8 +177,24 @@ class CodingTools:
     async def snapshot(self):
         return await self.files.snapshot()
 
+    def rememberable(self, name):
+        return name in _WRITES or self.shell.rememberable(name)
+
+    async def request(self, name, args):
+        return await self.policy.approve(
+            name,
+            args,
+            self.approve,
+            rememberable=self.rememberable(name)
+            and self.approve is not console_approval,
+        )
+
     def schemas(self):
+        if self.plan.enabled:
+            return [*Reader(self).schemas(), self.plan.schema()]
         schemas = self.files.schemas()
+        if self.plan.items:
+            schemas.append(self.plan.schema())
         for item in schemas:
             if item["function"]["name"] == "propose_patch":
                 item["function"]["description"] += (
@@ -184,12 +214,9 @@ class CodingTools:
             ]
         )
         if self.args.shell:
-            schemas.append(
-                function(
-                    "shell",
-                    "Request explicit permission to run a Bash command in this checkout. 90s timeout. Returns combined output.",
-                    command="string",
-                )
+            schemas.extend(
+                function(name, description, **params)
+                for name, (description, params) in SHELL_TOOLS.items()
             )
         if self.args.subagents:
             schemas.append(
@@ -209,6 +236,8 @@ class CodingTools:
         )
 
     async def verify(self):
+        if self.plan.enabled:
+            return []
         return await self.gate.verify(await self.files.verify(), self.checks)
 
     async def _delegate(self, args):
@@ -219,16 +248,20 @@ class CodingTools:
         ):
             raise ValueError("Invalid research task or subagent budget exhausted.")
         self.delegated += 1
-        model = ChatModel(
-            base_url=self.args.base_url,
-            model=self.model_id,
-            api_key=os.getenv("H2_API_KEY"),
-            reasoning_effort=self.reasoning_effort,
+        model = (
+            self.model_factory()
+            if self.model_factory
+            else ChatModel(
+                base_url=self.args.base_url,
+                model=self.model_id,
+                api_key=os.getenv("H2_API_KEY"),
+                reasoning_effort=self.reasoning_effort,
+            )
         )
 
         async def record(event):
             if event["type"] == "usage":
-                self.journal.usage(event["usage"])
+                self.journal.usage(event["usage"], update_context=False)
 
         return await run_agent(
             model=model,
@@ -240,25 +273,17 @@ class CodingTools:
         )
 
     async def call(self, name, args):
-        if name == "shell" and self.args.shell:
-            command = args.get("command")
-            if (
-                set(args) != {"command"}
-                or not isinstance(command, str)
-                or not command.strip()
-                or len(command) > 8192
-                or "\0" in command
+        if name == "update_plan" and (self.plan.enabled or self.plan.items):
+            return self.plan.update(args)
+        if self.plan.enabled:
+            return await Reader(self).call(name, args)
+        if name in SHELL_TOOLS and self.args.shell:
+            validate_shell_call(name, args)
+            if self.shell.approval_required(name) and not await self.request(
+                name, args
             ):
-                raise ValueError("Expected a Bash command up to 8192 characters.")
-            if not await self.approve(name, args):
                 return {"error": "Permission denied."}
-            code, output = await cancellable(
-                execute,
-                ["bash", "--noprofile", "--norc", "-c", command],
-                self.workspace,
-                90,
-            )
-            return {"exit_code": code, "output": output, "ok": code == 0}
+            return await self.shell.call(name, args)
         if name == "delegate" and self.args.subagents:
             return await self._delegate(args)
         if name.startswith("ext_"):
@@ -266,7 +291,7 @@ class CodingTools:
         if (
             name in _WRITES
             and (self.args.ask or name in {"delete_file", "move_file"})
-            and not await self.approve(name, args)
+            and not await self.request(name, args)
         ):
             return {"error": "Permission denied."}
         spec = (await self.snapshot())["spec"]
@@ -306,30 +331,44 @@ class CodingTools:
         self.delegated = 0
         context = await self.files.instructions(prompt)
         history = self.journal.context(conversation.turns, conversation.through)
-        recovery = self.journal.start(
-            prompt,
-            conversation.count + 1,
-            recover=recover,
-            workspace=str(self.workspace),
-        )
-        self.journal.data["model"] = self.model_id
-        async with self.extensions:
-            result = await run_agent(
-                model=model,
-                tools=self,
-                prompt=prompt,
-                history=history,
-                reference=context,
-                images=[image] if image else None,
-                summary=conversation.summary,
-                max_turns=self.args.max_turns,
-                on_event=report,
-                journal=self.journal,
-                steering=steering,
-                recovery=recovery,
-                auto_rollback=self.args.auto_rollback,
+        if self.plan.enabled and self.gate.pending:
+            raise ValueError(
+                "Resolve outstanding checks in coding mode before planning."
             )
-        self.journal.finish(result)
-        if result["status"] == "completed":
-            conversation.reload()
-        return result
+        if recover and self.journal.data.get("planning", False) != self.plan.enabled:
+            raise ValueError("Recover in the original mode. Use /plan on or /plan off.")
+        self.files.begin_turn(conversation.count + 1)
+        try:
+            recovery = self.journal.start(
+                prompt,
+                conversation.count + 1,
+                recover=recover,
+                workspace=str(self.workspace),
+                planning=self.plan.enabled,
+            )
+            self.journal.data["model"] = self.model_id
+            async with nullcontext() if self.plan.enabled else self.extensions:
+                result = await run_agent(
+                    model=model,
+                    tools=self,
+                    prompt=prompt,
+                    history=history,
+                    reference="\n".join(filter(None, [context, self.plan.context()])),
+                    instructions="Read-only plan mode. Inspect and use update_plan to prepare a checklist. No implementation or verification."
+                    if self.plan.enabled
+                    else "",
+                    images=[image] if image else None,
+                    summary=conversation.summary,
+                    max_turns=self.args.max_turns,
+                    on_event=report,
+                    journal=self.journal,
+                    steering=steering,
+                    recovery=recovery,
+                    auto_rollback=self.args.auto_rollback,
+                )
+            self.journal.finish(result)
+            if result["status"] == "completed":
+                conversation.reload()
+            return result
+        finally:
+            self.files.end_turn()

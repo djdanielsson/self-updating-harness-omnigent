@@ -68,6 +68,10 @@ class ProviderError(RuntimeError):
     """A sanitized error that can be reported by the runner."""
 
 
+class InferenceUnavailable(ProviderError):
+    """Recoverable failure before any assistant text was delivered."""
+
+
 class _TransientError(ProviderError):
     def __init__(self, message: str, retry_after: float = 0) -> None:
         super().__init__(message)
@@ -379,10 +383,7 @@ class ChatModel:
             raise ValueError("Invalid H2_PROVIDER")
         if reasoning_effort is None:
             reasoning_effort = os.environ.get("H2_REASONING_EFFORT")
-        if (
-            reasoning_effort is not None
-            and reasoning_effort not in REASONING_EFFORTS
-        ):
+        if reasoning_effort is not None and reasoning_effort not in REASONING_EFFORTS:
             raise ValueError("Invalid H2_REASONING_EFFORT")
         max_output_tokens = _number(
             "H2_MAX_OUTPUT_TOKENS", max_output_tokens, None, int, 1, 1_000_000_000
@@ -559,8 +560,10 @@ class ChatModel:
             except (httpx.HTTPError, httpx.InvalidURL):
                 raise ProviderError(_REQUEST_FAILED) from None
 
-            if previewed or attempt == self._max_retries or retry_after > 10:
+            if previewed:
                 raise ProviderError(error)
+            if attempt == self._max_retries or retry_after > 10:
+                raise InferenceUnavailable(error)
             await asyncio.sleep(max(retry_after, 0.5 * 2**attempt))
 
         raise AssertionError("Inference retries exhausted")
@@ -681,21 +684,23 @@ async def list_models(
     target = url.copy_with(raw_path=_api_path(url, provider) + b"/models")
     try:
         async with asyncio.timeout(timeout):
-            async with httpx.AsyncClient(
-                headers=request_headers,
-                timeout=timeout,
-                trust_env=False,
-                follow_redirects=False,
-                verify=_verify(ca_bundle),
-            ) as client:
-                async with client.stream("GET", target) as response:
-                    if not response.is_success:
-                        raise ProviderError(
-                            f"Inference provider returned HTTP {response.status_code}."
-                        )
-                    data = bytearray()
-                    async for chunk in _response_chunks(response, chunk_size=16384):
-                        data.extend(chunk)
+            async with (
+                httpx.AsyncClient(
+                    headers=request_headers,
+                    timeout=timeout,
+                    trust_env=False,
+                    follow_redirects=False,
+                    verify=_verify(ca_bundle),
+                ) as client,
+                client.stream("GET", target) as response,
+            ):
+                if not response.is_success:
+                    raise ProviderError(
+                        f"Inference provider returned HTTP {response.status_code}."
+                    )
+                data = bytearray()
+                async for chunk in _response_chunks(response, chunk_size=16384):
+                    data.extend(chunk)
     except TimeoutError:
         raise ProviderError(_TIMED_OUT) from None
     except (httpx.HTTPError, httpx.InvalidURL):

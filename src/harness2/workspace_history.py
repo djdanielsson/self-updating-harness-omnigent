@@ -7,7 +7,7 @@ import secrets
 import stat
 from collections.abc import Iterator
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from difflib import unified_diff
 from pathlib import Path
 
@@ -30,6 +30,19 @@ class Change:
     path: str
     before: Entry | None
     after: Entry | None
+
+
+@dataclass(frozen=True)
+class Checkpoint:
+    changes: list[Change]
+    turn: int | None = None
+
+
+@dataclass(frozen=True)
+class History:
+    records: list[Checkpoint] = field(default_factory=list)
+    trimmed_through: int = 0
+    exists: bool = field(default=True, compare=False)
 
 
 def reverse(changes: list[Change]) -> list[Change]:
@@ -78,7 +91,7 @@ class WorkspaceHistory:
         self._directory = directory.resolve() if directory is not None else None
         if self._directory is not None and self._directory.is_relative_to(workspace):
             raise ValueError("keep workspace checkpoints outside the workspace")
-        self._memory: list[list[Change]] = []
+        self._memory = History(exists=False)
 
     @contextmanager
     def locked(self) -> Iterator[int | None]:
@@ -111,13 +124,13 @@ class WorkspaceHistory:
         finally:
             os.close(directory)
 
-    def load(self, directory: int | None) -> list[list[Change]]:
+    def load(self, directory: int | None) -> History:
         if directory is None:
             return self._memory
         try:
             fd = os.open("history.json", _READ_FLAGS, dir_fd=directory)
         except FileNotFoundError:
-            return []
+            return History(exists=False)
         with os.fdopen(fd, "rb") as stream:
             if not _private_regular(os.fstat(stream.fileno())):
                 raise ValueError("invalid workspace checkpoint file")
@@ -126,44 +139,67 @@ class WorkspaceHistory:
             raise ValueError("workspace checkpoint history exceeds the size limit")
         try:
             payload = json.loads(raw)
-            if payload["version"] != 1 or payload["workspace"] != str(self._workspace):
+            version = payload["version"]
+            if version not in {1, 2} or payload["workspace"] != str(self._workspace):
                 raise ValueError("checkpoint history belongs to another workspace")
-            records = [
-                [
-                    Change(path, _decode(before), _decode(after))
-                    for path, before, after in record
-                ]
-                for record in payload["records"]
-            ]
+            trimmed = payload["trimmed_through"] if version == 2 else 0
+            if type(trimmed) is not int or not 0 <= trimmed < 2**63:
+                raise ValueError("invalid checkpoint retention boundary")
+            records = []
+            for record in payload["records"]:
+                turn, changes = record if version == 2 else (None, record)
+                if turn is not None and (type(turn) is not int or not 0 < turn < 2**63):
+                    raise ValueError("invalid checkpoint turn")
+                records.append(
+                    Checkpoint(
+                        [
+                            Change(path, _decode(before), _decode(after))
+                            for path, before, after in changes
+                        ],
+                        turn,
+                    )
+                )
         except (AttributeError, KeyError, TypeError, ValueError, RecursionError) as exc:
             raise ValueError("invalid workspace checkpoint history") from exc
         if len(records) > MAX_UNDO_STEPS:
             raise ValueError("workspace checkpoint history exceeds the undo limit")
-        return records
+        return History(records, trimmed)
 
-    def save(self, directory: int | None, records: list[list[Change]]) -> None:
-        records = records[-MAX_UNDO_STEPS:]
-        body = [
-            [[item.path, _encode(item.before), _encode(item.after)] for item in record]
+    def save(self, directory: int | None, history: History) -> None:
+        records = history.records[-MAX_UNDO_STEPS:]
+        dropped = len(history.records) - len(records)
+        encoded = [
+            json.dumps(
+                [
+                    record.turn,
+                    [
+                        [item.path, _encode(item.before), _encode(item.after)]
+                        for item in record.changes
+                    ],
+                ],
+                ensure_ascii=True,
+                separators=(",", ":"),
+            )
             for record in records
         ]
-        encoded = [
-            json.dumps(record, ensure_ascii=True, separators=(",", ":"))
-            for record in body
-        ]
-        header = json.dumps(
-            {"version": 1, "workspace": str(self._workspace)}, ensure_ascii=True
-        )
-        remaining = sum(map(len, encoded)) + len(header) + len(encoded) + 16
+        header = {"version": 2, "workspace": str(self._workspace)}
+        remaining = sum(map(len, encoded)) + len(json.dumps(header)) + len(encoded) + 50
         while remaining > _MAX_HISTORY_BYTES and len(encoded) > 1:
             remaining -= len(encoded.pop(0)) + 1
             records = records[1:]
+            dropped += 1
         if remaining > _MAX_HISTORY_BYTES:
             raise ValueError("workspace transaction exceeds the checkpoint size limit")
+        trimmed = max(
+            [history.trimmed_through]
+            + [record.turn or 0 for record in history.records[:dropped]]
+        )
         if directory is None:
-            self._memory = records
+            self._memory = History(records, trimmed)
             return
-        data = (header[:-1] + ',"records":[' + ",".join(encoded) + "]}").encode("ascii")
+        header["trimmed_through"] = trimmed
+        prefix = json.dumps(header, ensure_ascii=True)[:-1]
+        data = (prefix + ',"records":[' + ",".join(encoded) + "]}").encode("ascii")
         name = f".history-{secrets.token_hex(12)}"
         fd = os.open(
             name, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600, dir_fd=directory

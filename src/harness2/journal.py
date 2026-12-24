@@ -94,12 +94,13 @@ class Journal:
     def interrupted(self):
         return self.data.get("status") in {"running", "blocked"}
 
-    def start(self, prompt, seq, *, recover=False, workspace=None):
+    def start(self, prompt, seq, *, recover=False, workspace=None, planning=False):
         old = self.data
         self.id = uuid4().hex
         self.data = {
             "prompt": prompt,
             "workspace": workspace,
+            "planning": planning,
             "pending_hooks": sorted(self.pending_hooks),
             "status": "running",
             "tools": [],
@@ -150,7 +151,9 @@ class Journal:
         self.data["steering"].append(message)
         self._save()
 
-    def usage(self, counts):
+    def usage(self, counts, *, update_context=True):
+        if update_context and type(counts.get("prompt_tokens")) is int:
+            self.data["context_tokens"] = counts["prompt_tokens"]
         for key, value in counts.items():
             if key in {
                 "prompt_tokens",

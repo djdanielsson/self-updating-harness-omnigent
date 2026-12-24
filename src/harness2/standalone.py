@@ -35,7 +35,18 @@ def add_commands(commands) -> None:
     tui.add_argument(
         "--no-stream", action="store_true", help="Wait for complete model responses"
     )
+    tui.add_argument(
+        "--profiles", type=Path, help="Trusted JSON provider profiles for /provider"
+    )
     _session_options(tui)
+    doctor = commands.add_parser(
+        "doctor", help="Check local dependencies, model and workspace settings"
+    )
+    doctor.add_argument(
+        "--online", action="store_true", help="Also query the configured model catalog"
+    )
+    doctor.add_argument("--workspace", type=Path, default=Path.cwd())
+    doctor.add_argument("--catalog", type=Path)
 
 
 def _session_options(run):
@@ -71,6 +82,11 @@ def _session_options(run):
         "--auto-rollback",
         action="store_true",
         help="Revert a new rule on repeated failure, keeping the task blocked",
+    )
+    run.add_argument(
+        "--worktree",
+        action="store_true",
+        help="Use a separate Git worktree for each fresh session",
     )
     run.add_argument("--workspace", type=Path, default=Path.cwd())
     run.add_argument(
@@ -237,6 +253,7 @@ async def run_task(args: argparse.Namespace, store: Store) -> bool:
     from .coding import CodingTools, attach
     from .conversation import Conversation
     from .provider import ChatModel
+    from .worktrees import session_workspace
 
     if not args.prompt.strip():
         raise ValueError("provide a task")
@@ -250,6 +267,9 @@ async def run_task(args: argparse.Namespace, store: Store) -> bool:
         )
     workspace, catalog, project = workspace_settings(args)
     grant = bind_session(args, store, project, sorted(catalog))
+    workspace = session_workspace(
+        store, grant["session_id"], workspace, enabled=args.worktree and not args.resume
+    )
     model_id, effort = model_selection(args, store, grant)
     if not model_id:
         raise ValueError(
@@ -281,7 +301,10 @@ async def run_task(args: argparse.Namespace, store: Store) -> bool:
         if not args.json:
             print("Compressing earlier conversation", file=sys.stderr)
         await conversation.compact(model)
-    result = await tools.run(model, conversation, args.prompt, report, image=image)
+    try:
+        result = await tools.run(model, conversation, args.prompt, report, image=image)
+    finally:
+        await tools.shell.close()
     final = await tools.snapshot()
     if tools.journal.data["usage"]:
         result["usage"] = tools.journal.data["usage"]

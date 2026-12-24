@@ -6,8 +6,8 @@ import os
 import re
 import secrets
 import stat
-from collections.abc import Iterator
-from contextlib import contextmanager
+from collections.abc import Callable, Iterator
+from contextlib import AbstractContextManager, contextmanager, nullcontext
 from copy import deepcopy
 from dataclasses import dataclass
 from hashlib import sha256
@@ -19,7 +19,9 @@ from . import engine
 from .workspace_git import Git
 from .workspace_history import (
     Change,
+    Checkpoint,
     Entry,
+    History,
     WorkspaceHistory,
     cumulative_diff,
     reverse,
@@ -376,6 +378,11 @@ def _text_output(text: str, truncated: bool) -> dict:
     return {"output": text[:low], "truncated": True}
 
 
+@dataclass(frozen=True)
+class _FileTurn:
+    seq: int
+
+
 class WorkspaceTools:
     """Use a fixed catalog and session binding for one workspace."""
 
@@ -388,6 +395,7 @@ class WorkspaceTools:
         allow_write: bool = False,
         files: bool = True,
         checkpoint_dir: Path | None = None,
+        write_guard: Callable[[], AbstractContextManager] = nullcontext,
     ) -> None:
         if files and (os.name != "posix" or not hasattr(os, "O_NOFOLLOW")):
             raise ValueError(
@@ -402,6 +410,8 @@ class WorkspaceTools:
         self._history = WorkspaceHistory(
             self._workspace, checkpoint_dir if files else None
         )
+        self._write_guard = write_guard
+        self._turn: _FileTurn | None = None
         self._tool_specs = dict(_SESSION_TOOLS)
         if files:
             self._tool_specs.update(
@@ -451,7 +461,7 @@ class WorkspaceTools:
                 return await asyncio.to_thread(self._run_checks, cancelled)
             finally:
                 cancelled.set()
-        return await asyncio.to_thread(self._dispatch, name, arguments)
+        return await asyncio.to_thread(self._dispatch, name, arguments, self._turn)
 
     async def snapshot(self) -> dict:
         return await asyncio.to_thread(self._snapshot, self._session.inspect)
@@ -467,10 +477,33 @@ class WorkspaceTools:
             raise ValueError("workspace writes are disabled")
         return await asyncio.to_thread(self._undo)
 
+    def begin_turn(self, seq: int) -> None:
+        with self._lock:
+            if self._turn is not None:
+                raise ValueError("a workspace turn is already active")
+            self._turn = _FileTurn(seq)
+
+    def end_turn(self) -> None:
+        with self._lock:
+            self._turn = None
+
+    @property
+    def workspace(self) -> Path:
+        return self._workspace
+
     async def instructions(self, prompt: str) -> str:
         if not self._files:
             return ""
         return await asyncio.to_thread(self._instructions, prompt)
+
+    def completion_files(self) -> list[str]:
+        """Paths for operator completion, using the same bounds as file tools."""
+        if not self._files:
+            return []
+        try:
+            return ["/".join(parts) for parts in self._walk([], _Scan())]
+        except OSError:
+            return []
 
     def _snapshot(self, operation, *args) -> dict:
         snapshot = operation(*args)
@@ -487,7 +520,9 @@ class WorkspaceTools:
             {key: snapshot[key] for key in _SNAPSHOT_FIELDS if key in snapshot}
         )
 
-    def _dispatch(self, name: str, arguments: dict) -> dict:
+    def _dispatch(
+        self, name: str, arguments: dict, turn: "_FileTurn | None" = None
+    ) -> dict:
         if name == "inspect":
             return self._snapshot(self._session.inspect)
         if name == "propose_patch":
@@ -500,6 +535,8 @@ class WorkspaceTools:
             if name not in _WRITES:
                 return operation(**arguments)
             with self._lock:
+                if turn is not self._turn:
+                    raise ValueError("workspace turn changed before the file write")
                 return operation(**arguments)
         except FileExistsError:
             raise ValueError("workspace file already exists") from None
@@ -807,11 +844,16 @@ class WorkspaceTools:
             ) from exc
 
     def _commit(self, changes: list[Change]) -> None:
-        with self._history.locked() as directory:
-            records = self._history.load(directory)
+        with self._history.locked() as directory, self._write_guard():
+            history = self._history.load(directory)
+            turn = self._turn.seq if self._turn is not None else None
+            next_history = History(
+                [*history.records, Checkpoint(changes, turn)],
+                history.trimmed_through,
+            )
             self._apply_changes(changes)
             try:
-                self._history.save(directory, [*records, changes])
+                self._history.save(directory, next_history)
             except (OSError, ValueError):
                 self._rollback(changes)
                 raise
@@ -820,24 +862,30 @@ class WorkspaceTools:
     def _changes(self) -> str:
         try:
             with self._lock, self._history.locked() as directory:
-                return cumulative_diff(self._history.load(directory), MAX_READ_BYTES)
+                history = self._history.load(directory)
+                return cumulative_diff(
+                    [record.changes for record in history.records], MAX_READ_BYTES
+                )
         except OSError as exc:
             raise ValueError("workspace checkpoints are inaccessible") from exc
 
     def _undo(self) -> str:
         try:
-            with self._lock, self._history.locked() as directory:
-                records = self._history.load(directory)
-                if not records:
+            with self._lock, self._history.locked() as directory, self._write_guard():
+                history = self._history.load(directory)
+                if not history.records:
                     return "No workspace changes to undo."
-                changes = reverse(records[-1])
+                keep = history.records[:-1]
+                changes = reverse(history.records[-1].changes)
                 self._apply_changes(changes)
                 try:
-                    self._history.save(directory, records[:-1])
+                    self._history.save(
+                        directory, History(keep, history.trimmed_through)
+                    )
                 except (OSError, ValueError):
                     self._rollback(changes)
                     raise
-                remaining = {item.path for record in records[:-1] for item in record}
+                remaining = {item.path for record in keep for item in record.changes}
                 self._edited_paths.difference_update(
                     item.path for item in changes if item.path not in remaining
                 )
@@ -847,6 +895,99 @@ class WorkspaceTools:
             ) from exc
         paths = ", ".join(item.path for item in changes)
         return f"Undid workspace change to {paths}."
+
+    def _preflight_rewind(self, remove: list[Checkpoint]) -> None:
+        original: dict[str, Entry | None] = {}
+        latest: dict[str, Entry | None] = {}
+        for record in remove:
+            for item in record.changes:
+                if item.path in latest and latest[item.path] != item.before:
+                    raise ValueError(
+                        f"workspace path changed between checkpoints: {item.path}"
+                    )
+                original.setdefault(item.path, item.before)
+                latest[item.path] = item.after
+        for path, expected in latest.items():
+            parts = path_parts(path)
+            try:
+                with self._directory(parts[:-1]) as directory:
+                    entry, _ = self._read_entry(directory, parts[-1])
+            except FileNotFoundError:
+                entry = None
+            if entry != expected:
+                raise ValueError(f"workspace path changed since checkpoint: {path}")
+            if entry is not None and entry.data is None:
+                with self._directory(parts) as child, os.scandir(child) as contents:
+                    if any(
+                        original.get(f"{path}/{item.name}", entry) is not None
+                        for item in contents
+                    ):
+                        raise ValueError(f"workspace directory is not empty: {path}")
+
+    @contextmanager
+    def timeline_changes(self, through: int | None) -> Iterator[Callable[[bool], int]]:
+        """Hold the history lock until the caller's transcript transaction commits."""
+        try:
+            with self._lock, self._history.locked() as directory:
+                if self._turn is not None:
+                    raise ValueError("finish the active workspace turn first")
+                history = self._history.load(directory)
+                if through is None:
+                    keep = [Checkpoint(record.changes) for record in history.records]
+                    remove = []
+                    updated = History(keep)
+                else:
+                    if history.trimmed_through > through:
+                        raise ValueError(
+                            "workspace checkpoints for this rewind have expired"
+                        )
+                    keep = []
+                    remove = []
+                    for record in history.records:
+                        if record.turn is not None and record.turn > through:
+                            remove.append(record)
+                        else:
+                            keep.append(record)
+                    if remove and not self._allow_write:
+                        raise ValueError(
+                            "resume with --write to rewind workspace changes"
+                        )
+                    updated = History(keep, history.trimmed_through)
+
+                applied: list[Change] = []
+                saved = False
+
+                def apply(require_history: bool) -> int:
+                    nonlocal saved
+                    if require_history and not history.exists:
+                        raise ValueError(
+                            "workspace checkpoints for this rewind are missing"
+                        )
+                    self._preflight_rewind(remove)
+                    for record in reversed(remove):
+                        changes = reverse(record.changes)
+                        self._apply_changes(changes)
+                        applied.extend(changes)
+                    if updated != history:
+                        self._history.save(directory, updated)
+                        saved = True
+                    return len(remove)
+
+                try:
+                    yield apply
+                except BaseException:
+                    self._rollback(applied)
+                    if saved:
+                        self._history.save(directory, history)
+                    raise
+                remaining = {item.path for record in keep for item in record.changes}
+                self._edited_paths.difference_update(
+                    item.path for item in applied if item.path not in remaining
+                )
+        except OSError as exc:
+            raise ValueError(
+                "workspace rewind could not access a checkpoint path"
+            ) from exc
 
     def _current_file(self, path: str, expected_digest: str) -> Entry:
         parts = path_parts(path)
@@ -1059,9 +1200,12 @@ class WorkspaceTools:
         for index, match in enumerate(_REFERENCE.finditer(prompt[:32_000])):
             if index == 24:
                 break
-            reference = next(group for group in match.groups() if group is not None)
+            double_quoted, single_quoted, bare = match.groups()
+            reference = (
+                bare.rstrip(".,:;!?") if bare else double_quoted or single_quoted
+            )
             try:
-                parts = path_parts(reference.removeprefix("./").rstrip(".,:;!?"))
+                parts = path_parts(reference.removeprefix("./"))
             except ValueError:
                 continue
             try:
@@ -1107,8 +1251,8 @@ class WorkspaceTools:
                 with self._history.locked() as directory:
                     edited_paths.update(
                         item.path
-                        for record in self._history.load(directory)
-                        for item in record
+                        for record in self._history.load(directory).records
+                        for item in record.changes
                     )
                 paths = engine.changed_paths(self._workspace, include=edited_paths)
                 names = engine.plan(spec, paths, set(self._catalog))

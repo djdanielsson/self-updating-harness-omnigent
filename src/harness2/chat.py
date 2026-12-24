@@ -66,91 +66,147 @@ def append_locked(
     return seq
 
 
+def _chat_cutoff(chat, through: int) -> dict:
+    changes = {"turn_count": through, "updated_at_ns": time.time_ns()}
+    if chat["through_seq"] > through:
+        changes.update(summary="", through_seq=0)
+    return changes
+
+
+def truncate_locked(
+    connection: Connection, session_id: str, through: int, expected_count: int | None
+) -> None:
+    """Remove later transcript turns under the caller's session lock."""
+    chat_row = chats.c.session_id == session_id
+    chat = connection.execute(select(chats).where(chat_row)).mappings().first()
+    count = chat["turn_count"] if chat is not None else 0
+    if expected_count is not None and count != expected_count:
+        raise Conflict("conversation changed before rewind; review it again")
+    if through > count:
+        raise ValueError("rewind requires a completed conversation turn")
+    connection.execute(
+        delete(chat_turns).where(
+            chat_turns.c.session_id == session_id, chat_turns.c.seq > through
+        )
+    )
+    if through == 0:
+        connection.execute(delete(chats).where(chat_row))
+    elif through < count:
+        connection.execute(
+            update(chats).where(chat_row).values(_chat_cutoff(chat, through))
+        )
+
+
 class ChatStore:
     """Transcript and settings operations for one installation database."""
 
     def fork_chat(
-        self, session_id: str, new_id: str, *, frozen: bool = False
+        self,
+        session_id: str,
+        new_id: str,
+        *,
+        frozen: bool = False,
+        through: int | None = None,
     ) -> dict[str, Any]:
-        """Copy a complete standalone chat and its draft into a new session."""
+        """Copy a standalone chat and its draft, optionally through a saved turn."""
+        with self._write() as connection:
+            return self._fork_chat_locked(
+                connection, session_id, new_id, frozen=frozen, through=through
+            )
+
+    def _fork_chat_locked(
+        self,
+        connection: Connection,
+        session_id: str,
+        new_id: str,
+        *,
+        frozen: bool,
+        through: int | None,
+    ) -> dict[str, Any]:
         new_id = label(new_id, "session ID")
         if type(frozen) is not bool:
             raise ValueError("frozen must be a boolean")
-        with self._write() as connection:
-            source = session_record(connection, session_id, lock=True)
-            checks = set(source["allowed_checks"])
-            for spec in (source["base_spec"], source["spec"], source["previous_spec"]):
-                if spec is not None:
-                    validate_spec(spec, checks)
-            if digest(source["spec"]) != source["digest"]:
-                raise ValueError("session draft digest mismatch")
-            token, capability = grant()
-            row = {column.name: source[column.name] for column in sessions.columns}
-            row.update(
-                session_id=new_id,
-                frozen=frozen or source["frozen"],
-                runner_generation=1,
-                **capability,
-            )
-            state = learning_state(source)
-            self._create_session(connection, row, state)
-            chat = (
-                connection.execute(
-                    select(chats).where(chats.c.session_id == session_id)
-                )
-                .mappings()
-                .first()
-            )
-            if chat is not None:
-                connection.execute(
-                    insert(chats).values(
-                        dict(chat)
-                        | {"session_id": new_id, "updated_at_ns": time.time_ns()}
-                    )
-                )
-                connection.execute(
-                    insert(chat_turns).from_select(
-                        ["session_id", "seq", "prompt", "answer"],
-                        select(
-                            literal(new_id),
-                            chat_turns.c.seq,
-                            chat_turns.c.prompt,
-                            chat_turns.c.answer,
-                        ).where(chat_turns.c.session_id == session_id),
-                    )
-                )
-            settings = (
-                connection.execute(
-                    select(session_settings).where(
-                        session_settings.c.session_id == session_id
-                    )
-                )
-                .mappings()
-                .first()
-            )
-            if settings is not None:
-                connection.execute(
-                    insert(session_settings).values(
-                        dict(settings)
-                        | {"session_id": new_id, "updated_at_ns": time.time_ns()}
-                    )
-                )
+        if through is not None and (
+            type(through) is not int or not 1 <= through < 2**63
+        ):
+            raise ValueError("fork requires a completed conversation turn")
+        source = session_record(connection, session_id, lock=True)
+        checks = set(source["allowed_checks"])
+        for spec in (source["base_spec"], source["spec"], source["previous_spec"]):
+            if spec is not None:
+                validate_spec(spec, checks)
+        if digest(source["spec"]) != source["digest"]:
+            raise ValueError("session draft digest mismatch")
+        token, capability = grant()
+        row = {column.name: source[column.name] for column in sessions.columns}
+        row.update(
+            session_id=new_id,
+            frozen=frozen or source["frozen"],
+            runner_generation=1,
+            **capability,
+        )
+        state = learning_state(source)
+        self._create_session(connection, row, state)
+        chat = (
+            connection.execute(select(chats).where(chats.c.session_id == session_id))
+            .mappings()
+            .first()
+        )
+        if through is not None and (chat is None or through > chat["turn_count"]):
+            raise ValueError("fork requires a completed conversation turn")
+        if chat is not None:
+            cutoff = chat["turn_count"] if through is None else through
             connection.execute(
-                insert(draft_events).from_select(
-                    [
-                        "session_id",
-                        "sequence",
-                        "kind",
-                        "previous_digest",
-                        "digest",
-                        "scopes",
-                        "changed_at",
-                    ],
-                    select(literal(new_id), *list(draft_events.columns)[1:]).where(
-                        draft_events.c.session_id == session_id
+                insert(chats).values(
+                    dict(chat) | _chat_cutoff(chat, cutoff) | {"session_id": new_id}
+                )
+            )
+            connection.execute(
+                insert(chat_turns).from_select(
+                    ["session_id", "seq", "prompt", "answer"],
+                    select(
+                        literal(new_id),
+                        chat_turns.c.seq,
+                        chat_turns.c.prompt,
+                        chat_turns.c.answer,
+                    ).where(
+                        chat_turns.c.session_id == session_id,
+                        chat_turns.c.seq <= cutoff,
                     ),
                 )
             )
+        settings = (
+            connection.execute(
+                select(session_settings).where(
+                    session_settings.c.session_id == session_id
+                )
+            )
+            .mappings()
+            .first()
+        )
+        if settings is not None:
+            connection.execute(
+                insert(session_settings).values(
+                    dict(settings)
+                    | {"session_id": new_id, "updated_at_ns": time.time_ns()}
+                )
+            )
+        connection.execute(
+            insert(draft_events).from_select(
+                [
+                    "session_id",
+                    "sequence",
+                    "kind",
+                    "previous_digest",
+                    "digest",
+                    "scopes",
+                    "changed_at",
+                ],
+                select(literal(new_id), *list(draft_events.columns)[1:]).where(
+                    draft_events.c.session_id == session_id
+                ),
+            )
+        )
         return {**snapshot(row | state), "token": token}
 
     def chat(

@@ -388,7 +388,11 @@ async def _dispatch(
     if "call_id" in activity:
         event["result"] = _tool_output(result)
     await emit(event)
-    if getattr(tools, "show_diagnostics", False) is True and isinstance(result, dict):
+    if (
+        "result" not in event
+        and getattr(tools, "show_diagnostics", False) is True
+        and isinstance(result, dict)
+    ):
         items = [
             {"check": r["name"], "output": r["output"]}
             for r in [*result.get("receipts", []), *result.get("hooks", [])]

@@ -173,6 +173,20 @@ def main() -> None:
 
     database_url = os.environ.get("H2_DATABASE_URL")
     try:
+        if args.command == "doctor":
+            from .routes import diagnose
+
+            lines = asyncio.run(
+                diagnose(
+                    args.workspace.resolve(strict=True),
+                    os.getenv("H2_BASE_URL"),
+                    os.getenv("H2_MODEL"),
+                    load_catalog(args.catalog) if args.catalog else {},
+                    online=args.online,
+                )
+            )
+            print("\n".join(lines))
+            return
         if args.command == "demo":
             from .demo import demonstrate
 
