@@ -43,13 +43,42 @@ On an **isolated Linux runner with Omnigent 0.27.0**, you can opt into a Ratatui
    RUN /opt/venv/bin/python -m harness2.install_omnigent_terminal --install
    ```
 
-   This opt-in step edits the installed Omnigent runner's `_auto_create_repl_terminal` at image build time. It checks the version and launch code and refuses conflicting hooks. Run without `--install` to check compatibility. Installing the wheel alone leaves Omnigent unchanged. No server image change is required for an already working Harness² Chat.
-3. Build a new host image tag and select it in the provider. In K3s, update `sandbox.kubernetes.image` and make sure the server has reloaded the configuration. Test with a **new runner**. Existing pods retain the previous image. Keep the previous tag for rollback.
-4. Send a distinctive message in Chat, open Terminal, and check for the same history under **Harness² · Omnigent**. Send a reply there and verify it appears once in Chat. Switch views to return to the conversation. Esc requests an interrupt. Ctrl+C closes the pane.
+   This installs the pane and the runner's model list. The installer checks the Omnigent version and source before replacing files. Omit `--install` to check compatibility. Installing the wheel alone leaves Omnigent unchanged.
+3. To enable the **web model picker** in an open session, install the same Harness² wheel in the **server** image. After any other Omnigent patches, run the following step there. The server needs no Rust binary. If one image serves both roles, run both steps in that image.
 
-The pane connects through a private Unix socket. The runner checks the tmux pane PID, user and executable. It uses its existing authenticated client to read the bound session's messages and post text or interrupts. The terminal never receives the runner credential. Omnigent still authorizes terminal access and enforces tool policies. No additional agent or standalone database is started.
+   ```dockerfile
+   RUN /opt/venv/bin/python -m harness2.install_omnigent_terminal --server --install
+   ```
 
-The pane displays the latest 40 text messages and polls for new messages while attached. Use `/refresh` to reload. Use Chat for approvals, attachments, tool details, session management and live streaming. If the pane shows a connection error it remains open and retries reads. A failed send is never retried automatically.
+4. On the runner, set `H2_MODEL` to the default ID and `H2_ALLOWED_MODELS` to space-separated additional IDs served by your endpoint. For example, replace these sample IDs with your provider's names.
+
+   ```sh
+   H2_MODEL=vendor/base
+   H2_ALLOWED_MODELS="vendor/fast vendor/large"
+   ```
+
+5. Use the rebuilt images and test with a fresh runner. Existing pods retain their previous image. Open a Harness² conversation and let the runner connect. The Chat composer loads the model list asynchronously. The list is specific to that runner, so this hook does not change the New Chat dialog. Omnigent-managed inference catalogs retain precedence.
+6. Select another model in Chat and open Terminal. Check the selection with `/status`. Send a message and verify it appears once in Chat. Use `/model` to switch back. Both views share the next turn's selection.
+
+### Hosted terminal commands
+
+Type `/` then press Tab to open the command list. Use ↑ or ↓ and Enter to insert a command, then add any arguments and press Enter to run it. Use `/help` for usage.
+
+| Command | Effect |
+| --- | --- |
+| `/model`, `/models` | Pick with ↑, ↓ and Enter, or list the allowed models. Esc closes the picker. With only one model, check the runner's `H2_ALLOWED_MODELS`. |
+| `/model 2`, `/model vendor/fast`, `/model default` | Set the shared model by number, ID or runner default. |
+| `/status`, `/context` | Show the current session, model and reported context usage when available. |
+| `!git status`, `/shell ls -la`, `/pwd`, `/changes` | Run one command in the default workspace and show output and exit status. Commands time out after 30 seconds. |
+| `/todo add Run tests`, `/todo start 1`, `/todo done 1`, `/tasks` | Edit or show the same checklist used by the agent in Chat. |
+| `/tools`, `/harness`, `/diff`, `/checks`, `/skill ID`, `/workflow ID` | List tools, inspect the draft, compare it to the pinned harness, run approved checks or use a saved resource. |
+| `/clear`, `/refresh`, `/interrupt`, `/quit` | Clear the screen, reload recent history, interrupt the turn (Esc) or close the pane (Ctrl+C). |
+
+Shell commands are **direct owner actions** through Omnigent's workspace shell. They run without agent tool approval. Their output stays in the pane and is never submitted to the model. Each command runs separately. Use `!cd subdir && ls` to change directories for a command. Checklist and harness commands run as shared turns under the existing tool policies and can also be entered in Chat.
+
+The pane connects through a private Unix socket. The runner checks the tmux pane PID, user and executable. The authenticated client stays in the runner. The pane never receives the runner credential or starts another agent.
+
+The pane displays the latest 40 text messages and polls while attached. Use Chat for approvals, attachments, tool details and live streaming. Use the Omnigent sidebar to create or resume conversations. A failed read is retried while attached. A failed send is never retried automatically.
 
 For troubleshooting, check the **runner** log for `Failed to auto-create omnigent REPL terminal` (launch failure) or `Auto-created omnigent REPL terminal` followed by a pane exit (attach failure). Check `tmux -V`, the workspace path and the installed hook in the running host. From a signed-in workstation, `omnigent attach SESSION_ID --server SERVER_URL` also joins the same live session.
 

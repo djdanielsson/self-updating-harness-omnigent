@@ -24,6 +24,7 @@ from omnigent.server.schemas import (
 from harness2 import engine
 from harness2.config import load_catalog
 from harness2.hooks import HookGate, file_hooks
+from harness2.omnigent_commands import command_result
 from harness2.process import cancellable
 from harness2.provider import ChatModel, ProviderError
 from harness2.runtime import (
@@ -674,12 +675,6 @@ class Harness2App(HarnessApp):
     ) -> tuple[dict, list[str]]:
         session_id = self._bind(ctx)
         base_url, selected = self._model_choice(request)
-        chunks: list[str] = []
-        injections = _Injections(ctx)
-        model = _ModelRunner(
-            ctx, request, selected, chunks, injections, base_url=base_url
-        )
-
         workspace = Path(
             os.environ.get("HARNESS_HARNESS2_WORKSPACE")
             or os.environ.get("H2_WORKSPACE")
@@ -720,6 +715,17 @@ class Harness2App(HarnessApp):
                 self._todos,
             )
             history, prompt, images = _messages(request.input)
+
+            if not images:
+                answer = await command_result(prompt, tools)
+                if answer is not None:
+                    return {"status": "completed", "text": answer}, []
+
+            chunks: list[str] = []
+            injections = _Injections(ctx)
+            model = _ModelRunner(
+                ctx, request, selected, chunks, injections, base_url=base_url
+            )
 
             watcher = asyncio.create_task(injections.watch())
             try:

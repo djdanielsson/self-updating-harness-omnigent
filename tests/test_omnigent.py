@@ -535,3 +535,59 @@ class OmnigentTest(unittest.IsolatedAsyncioTestCase):
             results[1]["items"],
             [{"item": 1, "text": "Check receipts", "status": "pending"}],
         )
+
+    async def test_hosted_commands_share_tools_and_respect_policy_without_inference(
+        self,
+    ):
+        from omnigent.runtime.harnesses._scaffold import (
+            PolicyVerdictPayload,
+            TurnContext,
+        )
+        from omnigent.server.schemas import CreateResponseRequest
+
+        from omnigent.community.harness.harness2.app import Harness2App
+
+        app = Harness2App()
+        calls = []
+
+        async def policy(evaluation_id, phase, data):
+            if phase == "PHASE_TOOL_CALL":
+                calls.append(data["name"])
+                if data["arguments"].get("action") == "done":
+                    return PolicyVerdictPayload(action="POLICY_ACTION_DENY")
+            return PolicyVerdictPayload(action="POLICY_ACTION_ALLOW")
+
+        async def execute(command):
+            ctx = TurnContext(
+                "response", asyncio.Queue(), asyncio.Event(), session_id="hosted"
+            )
+            ctx.evaluate_policy = policy
+            request = CreateResponseRequest(
+                model="agent",
+                input=[
+                    {"role": "user", "content": "/todo add already executed"},
+                    {"role": "assistant", "content": "OK"},
+                    {"role": "user", "content": command},
+                ],
+            )
+            result, _ = await app._drive(request, ctx)
+            return result["text"]
+
+        with (
+            patch.dict(
+                os.environ,
+                {"H2_MODEL": "test", "H2_BASE_URL": "https://example.invalid"},
+                clear=True,
+            ),
+            patch("omnigent.community.harness.harness2.app.ChatModel") as model,
+        ):
+            self.assertIn("todo", await execute("/tools"))
+            self.assertIn("Todo 0/1", await execute("/todo add Run tests"))
+            self.assertIn("in_progress", await execute("/todo start 1"))
+            self.assertIn("denied", await execute("/tasks done 1"))
+            self.assertIn("in_progress  Run tests", await execute("/todo"))
+            self.assertIn("Usage", await execute("/todo done bad"))
+            self.assertIn("No changes", await execute("/diff"))
+            self.assertIn("baseline", await execute("/harness"))
+            self.assertEqual(calls, ["todo"] * 4 + ["inspect"] * 2)
+            model.assert_not_called()

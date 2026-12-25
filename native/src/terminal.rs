@@ -59,6 +59,17 @@ fn safe(text: &str) -> String {
         .collect()
 }
 
+enum PickerKind {
+    Resume,
+    Model,
+    Command,
+}
+
+struct Picker {
+    kind: PickerKind,
+    rows: Vec<(String, String)>,
+}
+
 #[derive(Default)]
 struct View {
     ready: bool,
@@ -72,7 +83,7 @@ struct View {
     scroll_back: u16,
     workers: BTreeMap<String, (String, String)>,
     commands: Vec<String>,
-    sessions: Option<Vec<(String, String)>>,
+    picker: Option<Picker>,
     selected: usize,
 }
 
@@ -106,7 +117,7 @@ impl View {
                 self.delta.clear();
             }
             Some("status") => self.status = event,
-            Some("sessions") => {
+            Some("sessions" | "models") => {
                 let rows = event["items"]
                     .as_array()
                     .into_iter()
@@ -121,8 +132,16 @@ impl View {
                 if rows.is_empty() {
                     self.push("note", "No saved conversations.");
                 } else {
-                    self.sessions = Some(rows);
-                    self.selected = 0;
+                    let kind = if event["event"] == "models" {
+                        PickerKind::Model
+                    } else {
+                        PickerKind::Resume
+                    };
+                    self.selected = rows
+                        .iter()
+                        .position(|(id, _)| event["current"] == id.as_str())
+                        .unwrap_or_default();
+                    self.picker = Some(Picker { kind, rows });
                 }
             }
             Some("worker") => {
@@ -269,6 +288,8 @@ impl View {
             "Enter allow to approve once · Esc denies".into()
         } else if self.busy {
             format!("{}{} · Esc stop", self.activity, working)
+        } else if self.ready && self.status["hosted_footer"].is_string() {
+            "Enter send · / Tab commands · /model · ! shell · /help · Ctrl+C quit".into()
         } else if self.ready {
             format!("Enter send · Ctrl+J newline · /help · Ctrl+C quit{working}")
         } else {
@@ -277,7 +298,12 @@ impl View {
         frame.render_widget(Paragraph::new(help).style(Style::default().fg(MUTED)), info);
         frame.render_widget(&self.editor, editor);
         frame.render_widget(Paragraph::new(self.context_line()), footer);
-        if let Some(rows) = &self.sessions {
+        if let Some(picker) = &self.picker {
+            let title = match picker.kind {
+                PickerKind::Model => " Select model  ·  ↑ ↓  Enter  Esc ",
+                PickerKind::Command => " Insert command  ·  ↑ ↓  Enter  Esc ",
+                PickerKind::Resume => " Resume  ·  ↑ ↓  Enter  Esc ",
+            };
             let popup = frame.area().inner(ratatui::layout::Margin {
                 horizontal: 2,
                 vertical: 2,
@@ -287,7 +313,8 @@ impl View {
             }
             let page_size = usize::from(popup.height.saturating_sub(2));
             let start = self.selected.saturating_sub(page_size.saturating_sub(1));
-            let lines = rows
+            let lines = picker
+                .rows
                 .iter()
                 .enumerate()
                 .skip(start)
@@ -310,8 +337,7 @@ impl View {
                 .collect::<Vec<_>>();
             frame.render_widget(Clear, popup);
             frame.render_widget(
-                Paragraph::new(lines)
-                    .block(Block::bordered().title(" Resume  ·  ↑ ↓  Enter  Esc ")),
+                Paragraph::new(lines).block(Block::bordered().title(title)),
                 popup,
             );
         }
@@ -320,10 +346,23 @@ impl View {
     fn complete(&mut self) {
         if let [prefix] = self.editor.lines() {
             if prefix.starts_with("/") && !prefix.contains(char::is_whitespace) {
-                let mut matches = self.commands.iter().filter(|name| name.starts_with(prefix));
-                if let Some(name) = matches.next().filter(|_| matches.next().is_none()) {
+                let matches: Vec<_> = self
+                    .commands
+                    .iter()
+                    .filter(|name| name.starts_with(prefix))
+                    .collect();
+                if let [name] = matches.as_slice() {
                     self.editor = editor();
                     self.editor.insert_str(format!("{name} "));
+                } else if !matches.is_empty() && self.status["hosted_footer"].is_string() {
+                    self.selected = 0;
+                    self.picker = Some(Picker {
+                        kind: PickerKind::Command,
+                        rows: matches
+                            .into_iter()
+                            .map(|name| (name.clone(), String::new()))
+                            .collect(),
+                    });
                 }
             }
         }
@@ -455,19 +494,31 @@ fn interact(mut input: impl io::Write, output: impl io::Read + Send + 'static) -
             }
             let event = event::read()?;
             dirty = true;
-            if let Some(rows) = &view.sessions {
+            if let Some(picker) = &view.picker {
                 if let Event::Key(key) = event {
                     if key.kind == KeyEventKind::Release {
                         continue;
                     }
                     match key.code {
                         KeyCode::Up => view.selected = view.selected.saturating_sub(1),
-                        KeyCode::Down => view.selected = (view.selected + 1).min(rows.len() - 1),
-                        KeyCode::Esc => view.sessions = None,
+                        KeyCode::Down => {
+                            view.selected = (view.selected + 1).min(picker.rows.len() - 1)
+                        }
+                        KeyCode::Esc => view.picker = None,
                         KeyCode::Enter => {
-                            let text = format!("/resume {}", rows[view.selected].0);
+                            let id = &picker.rows[view.selected].0;
+                            let text = match picker.kind {
+                                PickerKind::Model => format!("/model {id}"),
+                                PickerKind::Resume => format!("/resume {id}"),
+                                PickerKind::Command => {
+                                    view.editor = editor();
+                                    view.editor.insert_str(format!("{id} "));
+                                    view.picker = None;
+                                    continue;
+                                }
+                            };
                             protocol::write(&mut input, &json!({"action":"prompt","text":text}))?;
-                            view.sessions = None;
+                            view.picker = None;
                         }
                         _ => {}
                     }

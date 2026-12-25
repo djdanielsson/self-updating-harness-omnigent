@@ -1,4 +1,4 @@
-"""Opt-in image build step for Omnigent 0.27.0 Linux hosts."""
+"""Opt-in terminal and session model picker for Omnigent 0.27.0 Linux images."""
 
 import argparse
 import os
@@ -27,37 +27,107 @@ def patched(source: str, binary: Path) -> str:
     return source[:start] + section + source[end:]
 
 
+def _replace(source, before, after):
+    if source.count(after) == 1:
+        return source
+    if source.count(before) != 1:
+        raise ValueError("Unrecognized Omnigent model picker code")
+    return source.replace(before, after)
+
+
+def runner_models(source):
+    before = '        harness = _session_harness_name(session_id)\n        if harness == "claude-native":'
+    return _replace(
+        source,
+        before,
+        """        harness = _session_harness_name(session_id)
+        if harness == "harness2":
+            from harness2.omnigent_models import model_rows
+            return JSONResponse(content={"models": model_rows()})
+        if harness == "claude-native":""",
+    )
+
+
+def server_models(source):
+    # Use Omnigent's existing asynchronous fetch, cache and model-options SSE
+    # notification. Community SDK sessions don't have a legacy native alias.
+    start = source.index("async def _fetch_model_options(")
+    prefix, tail = source[:start], source[start:]
+    tail = _replace(
+        tail,
+        "    if endpoint is None:\n        # ACP sessions",
+        '    if endpoint is None and harness != "harness2":\n        # ACP sessions',
+    )
+    tail = _replace(
+        tail,
+        'fallback_path=f"/v1/sessions/{session_id}/{endpoint}",',
+        'fallback_path=f"/v1/sessions/{session_id}/{endpoint}" if endpoint else None,',
+    )
+    # Signal the configured picker on the *response* only. Leave the stored
+    # inference snapshot and any managed provider's restrictions untouched.
+    tail = _replace(
+        tail,
+        "    response.inference_configured = inference_configured\n",
+        """    response.inference_configured = inference_configured
+    if harness == "harness2" and not inference_configured and model_options:
+        response.inference_configured = True
+        if not response.llm_model:
+            response.llm_model = conv.model_override or next(
+                (row["id"] for row in model_options if row.get("isDefault")), None
+            )
+""",
+    )
+    return prefix + tail
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--binary", type=Path, default=Path("/usr/local/bin/h2-native"))
     parser.add_argument(
-        "--install", action="store_true", help="Update the host image's runner"
+        "--server",
+        action="store_true",
+        help="Install the web picker on the server instead of the runner",
+    )
+    parser.add_argument(
+        "--install", action="store_true", help="Update the installed Omnigent package"
     )
     args = parser.parse_args()
     dist = distribution("omnigent")
     if sys.platform != "linux" or dist.version != "0.27.0":
-        parser.error("This hook targets Omnigent 0.27.0 on Linux")
-    binary = args.binary.resolve(strict=True)
-    if not binary.is_file() or not os.access(binary, os.X_OK):
-        parser.error("Expected an executable h2-native binary")
-    path = Path(dist.locate_file("omnigent/runner/native/orchestration.py"))
-    source = path.read_text()
-    result = patched(source, binary)
-    compile(result, str(path), "exec")
-    if source == result:
-        print("Harness² terminal hook installed")
-    elif args.install:
+        parser.error("This integration targets Omnigent 0.27.0 on Linux")
+    if args.server:
+        hooks = {"server/routes/_sessions/orchestration.py": server_models}
+    else:
+        binary = args.binary.resolve(strict=True)
+        if not binary.is_file() or not os.access(binary, os.X_OK):
+            parser.error("Expected an executable h2-native binary")
+        hooks = {
+            "runner/native/orchestration.py": lambda source: patched(source, binary),
+            "runner/model_option_routes.py": runner_models,
+        }
+    changes = {}
+    for name, patch in hooks.items():
+        path = Path(dist.locate_file("omnigent/" + name))
+        source = path.read_text()
+        result = patch(source)
+        compile(result, str(path), "exec")
+        if source != result:
+            changes[path] = result
+    if not args.install and changes:
+        print("Compatible image. Use --install to enable the integration.")
+        return
+    for path, result in changes.items():
         # Replace the file without modifying any hard-linked package cache.
         with tempfile.TemporaryDirectory(dir=path.parent) as root:
             updated = Path(root) / path.name
             updated.write_text(result)
             updated.chmod(path.stat().st_mode & 0o777)
             updated.replace(path)
-        print("Installed Harness² terminal hook")
-    else:
-        print(
-            "Compatible host. Use --install during the host image build to enable Terminal."
-        )
+    print(
+        "Harness² server picker installed"
+        if args.server
+        else "Harness² terminal and runner catalog installed"
+    )
 
 
 if __name__ == "__main__":

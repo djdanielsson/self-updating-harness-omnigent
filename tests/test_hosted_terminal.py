@@ -46,6 +46,8 @@ class HostedPaneTest(unittest.IsolatedAsyncioTestCase):
         agent.os_env.sandbox = OSEnvSandboxSpec(type="none")
         unavailable = False
         turns = []
+        selected = []
+        shell = []
         items = []
         events = []
 
@@ -75,7 +77,34 @@ class HostedPaneTest(unittest.IsolatedAsyncioTestCase):
                 return httpx.Response(401)
             base = f"/v1/sessions/{sid}"
             if request.method == "PATCH" and request.url.path == base:
+                patch_body = json.loads(request.content)
+                if "model_override" in patch_body:
+                    selected.append(patch_body["model_override"])
                 return httpx.Response(200, json={})
+            if request.method == "GET" and request.url.path == base:
+                return httpx.Response(
+                    200,
+                    json={
+                        "model_override": selected[-1] if selected else None,
+                        "context_window": 2000,
+                        "last_total_tokens": 600,
+                    },
+                )
+            if (
+                request.method == "POST"
+                and request.url.path == base + "/resources/environments/default/shell"
+            ):
+                shell.append(json.loads(request.content)["command"])
+                if shell[-1] == "denied":
+                    return httpx.Response(403)
+                return httpx.Response(
+                    200,
+                    json={
+                        "stdout": "Shell worked",
+                        "stderr": "test stderr",
+                        "exit_code": 7,
+                    },
+                )
             if request.method == "GET" and request.url.path == base + "/items":
                 after = request.url.params.get("after")
                 return httpx.Response(
@@ -106,6 +135,8 @@ class HostedPaneTest(unittest.IsolatedAsyncioTestCase):
                     "HOME": root,
                     "OMNIGENT_RUNNER_WORKSPACE": root,
                     "H2_API_KEY": "private",
+                    "H2_MODEL": "base",
+                    "H2_ALLOWED_MODELS": "base vendor/fast",
                 },
             ),
         ):
@@ -150,6 +181,28 @@ class HostedPaneTest(unittest.IsolatedAsyncioTestCase):
                     unavailable = False
                     await pane.send("/refresh")
                     await expect(pane, "Reconnected to Chat")
+                    await pane.send("/models")
+                    await expect(pane, "2. vendor/fast")
+                    await pane.send("/model unavailable")
+                    await expect(pane, "Model unavailable")
+                    await pane.send("/", keys="Tab")
+                    await expect(pane, "Insert command")
+                    await pane.send(keys="Enter Enter")
+                    await expect(pane, "Select model")
+                    await pane.send(keys="Down Enter")
+                    await expect(pane, "Selected vendor/fast")
+                    await pane.send("/context")
+                    await expect(pane, "600 / 2,000 tokens (30%)")
+                    await pane.send("/shell echo test")
+                    screen = await expect(pane, "Exit 7")
+                    self.assertIn("Shell worked", screen)
+                    self.assertIn("test stderr", screen)
+                    await pane.send("!denied")
+                    await expect(pane, "failed (403)")
+                    await pane.send("/unknown")
+                    await expect(pane, "Unknown hosted command")
+                    self.assertEqual(shell, ["echo test", "denied"])
+                    self.assertEqual(selected, ["vendor/fast"])
                     await pane.send("from terminal")
                     screen = await expect(pane, "Reply from Omnigent")
                     self.assertEqual(screen.count("from terminal"), 1)
@@ -168,3 +221,91 @@ class HostedPaneTest(unittest.IsolatedAsyncioTestCase):
                     )
                 finally:
                     await terminals.cleanup_conversation(sid)
+
+
+@unittest.skipUnless(os.getenv("H2_TEST_HOSTED") == "1", "needs installed picker hooks")
+class HostedModelPickerTest(unittest.IsolatedAsyncioTestCase):
+    async def test_runner_route_to_web_session_snapshot(self):
+        from unittest.mock import Mock
+
+        from fastapi import FastAPI
+        from omnigent.entities.conversation import Conversation
+        from omnigent.runner.model_option_routes import register_model_option_routes
+        from omnigent.server.routes._sessions import orchestration as api
+
+        from omnigent.community.harness.harness2.app import Harness2App
+
+        app = FastAPI()
+        sid = "conv_h2_picker"
+        register_model_option_routes(
+            app,
+            _claude_model_options_rows={},
+            _codex_native_model_options=None,
+            _opencode_native_model_options=None,
+            _resolve_session_agent_spec=None,
+            _resolve_session_claude_launch_config=None,
+            _resolve_session_skills=None,
+            _session_cursor_model_names={},
+            _session_spec_cache={},
+            server_client=None,
+            _session_harness_name=lambda session: (
+                "harness2" if session == sid else "pi"
+            ),
+        )
+        conv = Conversation(
+            id=sid,
+            created_at=1,
+            updated_at=1,
+            root_conversation_id=sid,
+            agent_id="agent_test",
+            harness_override="harness2",
+            pending_elicitation_count=0,
+        )
+
+        async def snapshot():
+            return await api._get_session_snapshot(
+                Mock(),
+                sid,
+                conversation=conv,
+                include_items=False,
+                include_live_status=False,
+                include_usage=False,
+            )
+
+        env = {
+            "H2_MODEL": "base",
+            "H2_ALLOWED_MODELS": "base vendor/fast vendor/fast bad!id",
+            "H2_BASE_URL": "https://example.invalid",
+            "H2_API_KEY": "private",
+        }
+        with patch.dict(os.environ, env, clear=True):
+            async with httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=app), base_url="http://runner"
+            ) as client:
+                with (
+                    patch("omnigent.runtime.get_runner_client", return_value=client),
+                    patch("omnigent.runtime.get_runner_router", return_value=None),
+                ):
+                    other = await client.get("/v1/sessions/other/model-options")
+                    self.assertEqual(other.json(), {"models": []})
+                    await snapshot()
+                    if task := api._model_options_inflight.get(sid):
+                        await asyncio.wait_for(task, 3)
+                    result = await snapshot()
+                    self.assertTrue(result.inference_configured)
+                    self.assertEqual(result.llm_model, "base")
+                    self.assertEqual(
+                        [row.id for row in result.model_options],
+                        ["base", "vendor/fast"],
+                    )
+                    self.assertNotIn("private", result.model_dump_json())
+                    conv.model_override = "vendor/fast"
+                    changed = await snapshot()
+                    self.assertEqual(changed.model_override, "vendor/fast")
+                    self.assertEqual(
+                        Harness2App._model_choice(changed)[1], "vendor/fast"
+                    )
+                    with self.assertRaisesRegex(ValueError, "allowlist"):
+                        Harness2App._model_choice(
+                            SimpleNamespace(model_override="other")
+                        )

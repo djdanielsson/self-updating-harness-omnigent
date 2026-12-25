@@ -12,14 +12,140 @@ from urllib.parse import quote
 
 import httpx
 
+from .omnigent_commands import AGENT_COMMANDS
+from .omnigent_models import model_rows, select_model
+
 _LOG = logging.getLogger(__name__)
 _TASKS = set()
 _LIMIT = 128 * 1024
-_HELP = (
-    "Enter sends a message to this Omnigent conversation. Esc interrupts the turn. "
-    "Use Chat for approvals, attachments and tool details. "
-    "Use Omnigent to switch or create sessions. Ctrl+C closes only this pane."
-)
+_HELP = {
+    "/model": "[ID | number | default]   List or switch the shared model",
+    "/models": "List configured models",
+    "/session": "Show the session and current model",
+    "/status": "Show the session and current model",
+    "/context": "Show last token usage and context capacity",
+    "/shell": "COMMAND   Run a one-shot workspace command (also !COMMAND)",
+    "/changes": "Show Git status",
+    "/pwd": "Show the workspace directory",
+    **AGENT_COMMANDS,
+    "/interrupt": "Interrupt the agent (Esc)",
+    "/clear": "Clear this screen only",
+    "/refresh": "Reload recent Chat messages",
+    "/help": "List commands",
+    "/quit": "Close this pane (Ctrl+C)",
+}
+
+
+async def _session_info(client, base):
+    response = await client.get(base, params={"include_usage": "false"}, timeout=10)
+    response.raise_for_status()
+    return response.json()
+
+
+def _current_model(info):
+    return (
+        info.get("model_override")
+        or info.get("llm_model")
+        or os.environ.get("H2_MODEL")
+        or "unknown"
+    )
+
+
+async def _show_status(writer, session_id, info):
+    model = _current_model(info)
+    total, window = info.get("last_total_tokens"), info.get("context_window")
+    if isinstance(window, int) and window > 0 and isinstance(total, int) and total >= 0:
+        bars = min(10, round(total * 10 / window))
+        model += (
+            "  " + "▰" * bars + "▱" * (10 - bars) + f"  {total / window:.0%} context"
+        )
+    await _send(
+        writer,
+        "status",
+        title="Harness² · Omnigent",
+        version_name=session_id,
+        mode="Shared with Chat",
+        hosted_footer=model + "  ·  Esc interrupt  ·  Approvals in Chat",
+    )
+
+
+async def _local_command(client, base, session_id, writer, name, value):
+    if name == "/help":
+        return "\n".join(f"{cmd}  {usage}" for cmd, usage in _HELP.items())
+    if name in {"/new", "/resume", "/sessions", "/clean"}:
+        return (
+            "This pane is bound to "
+            + session_id
+            + ". Use New Chat or the session list to change sessions."
+        )
+    if name in {"/shell", "/changes", "/pwd"}:
+        command = {"/changes": "git status --short --branch", "/pwd": "pwd"}.get(
+            name, value
+        )
+        if not command:
+            return "Usage  /shell COMMAND or !COMMAND"
+        await _send(writer, "line", style="user", text="$ " + command)
+        # Only interactive pane input reaches the server's owner-only workspace
+        # route. Never interpret Chat history or agent output as shell input.
+        response = await client.post(
+            base + "/resources/environments/default/shell",
+            json={"command": command, "timeout": 30},
+            timeout=40,
+        )
+        response.raise_for_status()
+        result = response.json()
+        output = "\n".join(
+            str(result[k]).rstrip() for k in ("stdout", "stderr") if result.get(k)
+        )
+        if len(output) > 15500:
+            output = output[:15500] + "\n[output truncated]"
+        status = (
+            "Timed out" if result.get("timed_out") else f"Exit {result['exit_code']}"
+        )
+        return f"{output}\n{status}" if output else status
+    if name in {"/model", "/models"}:
+        if value and name == "/model":
+            selected = select_model(value)
+            response = await client.patch(
+                base, json={"model_override": selected}, timeout=15
+            )
+            response.raise_for_status()
+            await _show_status(writer, session_id, {"model_override": selected})
+            return f"Selected {selected} for the next turn in Chat and Terminal."
+        info = await _session_info(client, base)
+        await _show_status(writer, session_id, info)
+        lines = [f"Current model  {_current_model(info)}"]
+        rows = model_rows()
+        for n, row in enumerate(rows, 1):
+            lines.append(
+                f"{n}. {row['id']}" + (" (default)" if row["isDefault"] else "")
+            )
+        if name == "/model" and len(rows) > 1:
+            await _send(
+                writer,
+                "models",
+                current=_current_model(info),
+                items=[
+                    {"id": row["id"], "title": "default" if row["isDefault"] else ""}
+                    for row in rows
+                ],
+            )
+        if len(rows) < 2:
+            lines.append("Set H2_ALLOWED_MODELS on the runner to offer more models.")
+        lines.append("Use /model ID or /model NUMBER to switch.")
+        return "\n".join(lines)
+    if name in {"/session", "/status", "/context"}:
+        info = await _session_info(client, base)
+        await _show_status(writer, session_id, info)
+        total = info.get("last_total_tokens")
+        window = info.get("context_window")
+        label = (
+            f"{total:,} tokens" if isinstance(total, int) else "No token usage reported"
+        )
+        if isinstance(window, int) and window > 0 and isinstance(total, int):
+            label = f"{total:,} / {window:,} tokens ({total / window:.0%})"
+        return f"Session  {session_id}\nModel  {_current_model(info)}\nContext  {label}"
+    return f"Unknown hosted command {name}. Use /help to list commands."
 
 
 def prepare_pane(agent_spec, session_id, server_client, binary):
@@ -138,15 +264,9 @@ async def _session(reader, writer, client, session_id, instance):
     base = "/v1/sessions/" + quote(session_id, safe="")
     if json.loads(await asyncio.wait_for(reader.readline(), 5)) != {"version": 1}:
         return
-    await _send(writer, "hello", version=1, commands=["/help", "/refresh", "/quit"])
-    await _send(
-        writer,
-        "status",
-        title="Harness² · Omnigent",
-        version_name=session_id,
-        mode="Shared with Chat",
-        hosted_footer="Esc interrupt · Approvals and tools in Chat",
-    )
+    await _send(writer, "hello", version=1, commands=list(_HELP))
+    await _show_status(writer, session_id, {})
+    initial = True
     cursor = None
     failed = False
     interval = 1
@@ -154,6 +274,13 @@ async def _session(reader, writer, client, session_id, instance):
         try:
             previous = cursor
             cursor = await _history(client, base, writer, cursor)
+            if initial or previous != cursor:
+                initial = False
+                # Session metadata is optional. A failed read must not block sending.
+                with contextlib.suppress(httpx.HTTPError, ValueError):
+                    await _show_status(
+                        writer, session_id, await _session_info(client, base)
+                    )
             interval = 1 if previous != cursor else min(interval + 1, 5)
             if failed:
                 await _send(writer, "line", style="note", text="Reconnected to Chat.")
@@ -202,20 +329,43 @@ async def _session(reader, writer, client, session_id, instance):
             body = {"type": "interrupt"}
         elif action == "prompt" and isinstance(request.get("text"), str):
             text = request["text"].strip()
-            if text == "/refresh":
-                cursor = None
+            if not text:
+                continue
+            if text in {"/refresh", "/clear"}:
+                if text == "/refresh":
+                    cursor = None
                 await _send(writer, "reset")
                 continue
-            if not text or text.startswith("/"):
-                await _send(writer, "line", style="note", text=_HELP)
+            if text.startswith("!"):
+                text = "/shell " + text[1:].lstrip()
+            name, *args = text.split(maxsplit=1)
+            if name == "/interrupt":
+                action = "cancel"
+                body = {"type": "interrupt"}
+            elif name.startswith("/") and name not in AGENT_COMMANDS:
+                try:
+                    reply = await _local_command(
+                        client, base, session_id, writer, name, args[0] if args else ""
+                    )
+                except httpx.HTTPError as error:
+                    status = getattr(
+                        getattr(error, "response", None), "status_code", None
+                    )
+                    reply = f"{name} failed ({status or 'network error'}). No automatic retry."
+                except (KeyError, TypeError, json.JSONDecodeError):
+                    reply = f"Unexpected Omnigent response to {name}."
+                except ValueError as error:
+                    reply = str(error)
+                await _send(writer, "line", style="note", text=reply)
                 continue
-            body = {
-                "type": "message",
-                "data": {
-                    "role": "user",
-                    "content": [{"type": "input_text", "text": text}],
-                },
-            }
+            else:
+                body = {
+                    "type": "message",
+                    "data": {
+                        "role": "user",
+                        "content": [{"type": "input_text", "text": text}],
+                    },
+                }
         else:
             continue
         try:
