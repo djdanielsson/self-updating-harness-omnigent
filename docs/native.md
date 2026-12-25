@@ -30,6 +30,8 @@ This terminal uses plain-text messages and diffs. Rich Markdown, inline file com
 
 Copy the compiled `h2-native` into the same host or runner image that imports the Harness² Python wheel. Build for that image's architecture and Linux libc. Point `H2_NATIVE_CORE` at the executable inside the runner, for example `/usr/local/bin/h2-native`. This is a runner environment variable. Keep using the existing `executor.harness: harness2` configuration and controller binding. The executable needs no Python interpreter inside the core subprocess. The Omnigent application continues to run in Python.
 
+To use Ratatui in the Omnigent web Terminal tab on an isolated Linux runner, follow the [host image instructions](omnigent.md#open-the-same-conversation-in-terminal). The pane shares the existing chat session.
+
 The Python adapter still evaluates inference and tool policy, dispatches upstream tools, handles steering and cancellation, and publishes Omnigent events. It opens model connections and controller grants in the Python process. The native subprocess receives protocol messages and starts with an empty environment. Existing runner isolation applies.
 
 ## What runs where

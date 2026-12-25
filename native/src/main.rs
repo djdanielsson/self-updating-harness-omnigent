@@ -26,6 +26,14 @@ fn entry() -> Result<ExitCode> {
     if mode == Some("core") {
         return core();
     }
+    #[cfg(target_os = "linux")]
+    if mode == Some("omnigent") {
+        if args.len() != 2 {
+            bail!("Omnigent supplies the session socket when opening Terminal");
+        }
+        terminal::attach(&args[1])?;
+        return Ok(ExitCode::SUCCESS);
+    }
     if mode == Some("--version") {
         println!("h2-native {}", env!("CARGO_PKG_VERSION"));
         return Ok(ExitCode::SUCCESS);

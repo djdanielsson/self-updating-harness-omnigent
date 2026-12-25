@@ -97,7 +97,7 @@ impl View {
                     .map(str::to_owned)
                     .collect();
             }
-            Some("hello") => bail!("Incompatible Python terminal host"),
+            Some("hello") => bail!("Incompatible Harness² terminal host"),
             Some("fatal") => bail!("{}", safe(text)),
             Some("reset") => {
                 self.messages.clear();
@@ -330,6 +330,9 @@ impl View {
     }
 
     fn context_line(&self) -> Line<'static> {
+        if let Some(label) = self.status["hosted_footer"].as_str() {
+            return Line::styled(safe(label), Style::default().fg(MUTED));
+        }
         let model = safe(self.status["model"].as_str().unwrap_or_default());
         let reported = self.status["tokens"].as_u64();
         let payload = self.status["payload_bytes"].as_u64().unwrap_or_default();
@@ -373,14 +376,39 @@ pub fn run(mut command: Command) -> Result<()> {
     if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
         bail!("Ratatui needs a terminal. Use h2-native run for scripts.");
     }
-    let _screen = Screen::enter()?;
-    let mut terminal = Terminal::new(CrosstermBackend::new(io::stdout()))?;
     let mut child = command.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null())
         .spawn().context("Launch the Harness² Python host. Set H2_NATIVE_PYTHON to the Python environment with Harness² installed")?;
-    let mut input = child.stdin.take().context("Missing Python host input")?;
+    let input = child.stdin.take().context("Missing Python host input")?;
     let output = child.stdout.take().context("Missing Python host output")?;
+    let result = interact(input, output);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while child.try_wait()?.is_none() {
+        if Instant::now() >= deadline {
+            child.kill()?;
+            child.wait()?;
+            break;
+        }
+        thread::sleep(Duration::from_millis(25));
+    }
+    result
+}
+
+// Only the tmux pane process connects. No Python child, credentials or local session.
+#[cfg(target_os = "linux")]
+pub fn attach(path: &std::ffi::OsStr) -> Result<()> {
+    use std::os::unix::net::UnixStream;
+    if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
+        bail!("Omnigent attach requires a terminal");
+    }
+    let stream = UnixStream::connect(path).context("Connect to the Omnigent session")?;
+    interact(stream.try_clone()?, stream)
+}
+
+fn interact(mut input: impl io::Write, output: impl io::Read + Send + 'static) -> Result<()> {
+    let _screen = Screen::enter()?;
+    let mut terminal = Terminal::new(CrosstermBackend::new(io::stdout()))?;
     let (tx, rx) = mpsc::sync_channel(64);
-    let reader = thread::spawn(move || {
+    let _reader = thread::spawn(move || {
         let mut output = BufReader::new(output);
         loop {
             match protocol::read(&mut output) {
@@ -413,7 +441,9 @@ pub fn run(mut command: Command) -> Result<()> {
                         dirty = true;
                     }
                     Err(mpsc::TryRecvError::Empty) => break,
-                    Err(mpsc::TryRecvError::Disconnected) => bail!("The Python host exited. Check that Harness² is installed in H2_NATIVE_PYTHON."),
+                    Err(mpsc::TryRecvError::Disconnected) => {
+                        bail!("The Harness² terminal connection closed.")
+                    }
                 }
             }
             if dirty {
@@ -485,6 +515,10 @@ pub fn run(mut command: Command) -> Result<()> {
                         }
                         (KeyCode::Enter, _) if view.ready => {
                             let prompt = view.editor.lines().join("\n");
+                            if view.status["hosted_footer"].is_string() && prompt.len() > 20000 {
+                                view.push("warning", "Message too long for Omnigent Terminal. Send up to 20 KB at a time.");
+                                continue;
+                            }
                             if view.approval {
                                 protocol::write(
                                     &mut input,
@@ -516,15 +550,5 @@ pub fn run(mut command: Command) -> Result<()> {
     drop(input);
     drop(terminal);
     drop(_screen);
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while child.try_wait()?.is_none() {
-        if Instant::now() >= deadline {
-            child.kill()?;
-            child.wait()?;
-            break;
-        }
-        thread::sleep(Duration::from_millis(25));
-    }
-    let _ = reader.join();
     result
 }

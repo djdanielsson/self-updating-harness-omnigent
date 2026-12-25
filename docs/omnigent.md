@@ -30,6 +30,29 @@ Harness² accepts text and images supported by the selected model. For steering,
 
 On resume, Omnigent supplies the earlier transcript. Harness² restores recent text and completed tool exchanges as context. Previously executed calls are represented as history and the runner uses its bound controller grant to restore the draft.
 
+## Open the same conversation in Terminal
+
+Omnigent normally starts `omnigent attach` inside tmux for an SDK harness. This CLI needs its own server login. A fresh OIDC-protected runner can answer in Chat while the embedded CLI exits with HTTP 401. The UI can then show “The harness is not running.” Repeatedly resuming the session cannot supply a missing login. Setting `H2_NATIVE_CORE` selects the turn loop only.
+
+On an **isolated Linux runner with Omnigent 0.27.0**, you can opt into a Ratatui pane instead. Use this with an agent whose `executor.harness` is `harness2` and whose `os_env.sandbox.type` is explicitly `none` because the runner is already isolated by its pod or container. Keep existing sandbox settings on other hosts. The hook leaves other agent specs on the standard Omnigent path.
+
+1. Pin the host build to a Harness² revision with this hook. Install the Python package and copy its matching Linux binary to `/usr/local/bin/h2-native` as described in the [native guide](native.md). Include tmux 3.3 or newer in the host.
+2. Add this step to the **host** Dockerfile after the existing runner patches and binary copy, before switching to the sandbox user. Adjust the interpreter for a different virtual environment.
+
+   ```dockerfile
+   RUN /opt/venv/bin/python -m harness2.install_omnigent_terminal --install
+   ```
+
+   This opt-in step edits the installed Omnigent runner's `_auto_create_repl_terminal` at image build time. It checks the version and launch code and refuses conflicting hooks. Run without `--install` to check compatibility. Installing the wheel alone leaves Omnigent unchanged. No server image change is required for an already working Harness² Chat.
+3. Build a new host image tag and select it in the provider. In K3s, update `sandbox.kubernetes.image` and make sure the server has reloaded the configuration. Test with a **new runner**. Existing pods retain the previous image. Keep the previous tag for rollback.
+4. Send a distinctive message in Chat, open Terminal, and check for the same history under **Harness² · Omnigent**. Send a reply there and verify it appears once in Chat. Switch views to return to the conversation. Esc requests an interrupt. Ctrl+C closes the pane.
+
+The pane connects through a private Unix socket. The runner checks the tmux pane PID, user and executable. It uses its existing authenticated client to read the bound session's messages and post text or interrupts. The terminal never receives the runner credential. Omnigent still authorizes terminal access and enforces tool policies. No additional agent or standalone database is started.
+
+The pane displays the latest 40 text messages and polls for new messages while attached. Use `/refresh` to reload. Use Chat for approvals, attachments, tool details, session management and live streaming. If the pane shows a connection error it remains open and retries reads. A failed send is never retried automatically.
+
+For troubleshooting, check the **runner** log for `Failed to auto-create omnigent REPL terminal` (launch failure) or `Auto-created omnigent REPL terminal` followed by a pane exit (attach failure). Check `tmux -V`, the workspace path and the installed hook in the running host. From a signed-in workstation, `omnigent attach SESSION_ID --server SERVER_URL` also joins the same live session.
+
 ## Persist an Omnigent session
 
 1. [Deploy the controller](deployment.md) and use [h2-provision](deployment.md#automate-runner-bindings) or the manual `h2 new` flow on its trusted side with the **actual Omnigent session ID** before sending the first task. Select the project, clean or saved starting point there. Use a catalog containing `{}` for guidance-only drafts.
