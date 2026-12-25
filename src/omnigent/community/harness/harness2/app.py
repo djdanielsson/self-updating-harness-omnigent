@@ -22,10 +22,9 @@ from omnigent.server.schemas import (
 )
 
 from harness2 import engine
-from harness2.config import load_catalog
+from harness2.config import load_catalog, response_limit
 from harness2.hooks import HookGate, file_hooks
 from harness2.omnigent_commands import command_result
-from harness2.omnigent_models import response_limit
 from harness2.process import cancellable
 from harness2.provider import ChatModel, ProviderError
 from harness2.runtime import (

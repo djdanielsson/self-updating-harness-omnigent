@@ -32,11 +32,20 @@ On resume, Omnigent supplies the earlier transcript. Harness² restores recent t
 
 ## Response limit and context usage
 
-Harness² allows **12 model responses per user request** by default. Each planning reply, reply requesting tools and repair attempt uses a response. Several tools requested in one reply count once. The final answer also needs a response. The context meter measures the tokens in the latest model exchange against the model's context window. A task can hit 12/12 responses at 5% context usage.
+Harness² allows **36 model responses per user request** by default. Each planning reply, reply requesting tools and repair attempt uses a response. Several tools requested in one reply count once. The final answer also needs a response. The context meter measures the tokens in the latest model exchange against the model's context window. A task can hit the response limit at 5% context usage.
 
 If the limit is reached, completion remains unverified. Send **Continue from the last tool result and verify the work** in the same conversation for a fresh response budget. Compressing history or raising `H2_MAX_OUTPUT_TOKENS` will not increase this budget.
 
-For longer tasks, set `H2_MAX_TURNS=36` in the Omnigent runner environment and start a fresh runner. Valid values are 1 through 60. A higher cap can increase runtime and inference costs. Check the configured cap with `/status` in Terminal. Standalone `h2 tui` and `h2 run` use `--max-turns` instead.
+Set the budget in [the Harness² TOML file](../examples/harness2.toml).
+
+```toml
+[runtime]
+max_turns = 100
+```
+
+Save it to `${XDG_CONFIG_HOME:-$HOME/.config}/harness2/config.toml` or set `H2_CONFIG` to the file's path. For Omnigent containers, mount it in the runner and set `H2_CONFIG` there. Harness² reads it for the next request. `/status` in Terminal shows the effective budget.
+
+Use any positive integer. `H2_MAX_TURNS` overrides the file, and `h2 tui --max-turns` or `h2 run --max-turns` takes precedence in standalone mode. Restart the standalone TUI after editing the file.
 
 ## Open the same conversation in Terminal
 

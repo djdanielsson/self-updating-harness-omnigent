@@ -10,7 +10,7 @@ from uuid import uuid4
 
 from sqlalchemy.engine import URL, make_url
 
-from .config import load_catalog
+from .config import load_catalog, response_limit
 from .provider_protocols import REASONING_EFFORTS
 from .store import Store
 
@@ -152,7 +152,9 @@ def _session_options(run):
         action="store_true",
         help="Summarize older chat near the context limit (extra model requests)",
     )
-    run.add_argument("--max-turns", type=int, default=12)
+    run.add_argument(
+        "--max-turns", type=int, help="Override the model response budget per request"
+    )
     identity = run.add_mutually_exclusive_group()
     identity.add_argument("--session", help="Name a fresh session (default: generated)")
     identity.add_argument(
@@ -259,8 +261,7 @@ def workspace_settings(args: argparse.Namespace) -> tuple[Path, dict, str]:
         raise ValueError(
             "--shell requires --write. Shell commands have full runner account access."
         )
-    if not 1 <= args.max_turns <= 60:
-        raise ValueError("provide a turn limit between 1 and 60")
+    args.max_turns = response_limit(args.max_turns)
     workspace = args.workspace.expanduser().resolve(strict=True)
     if not workspace.is_dir():
         raise ValueError("workspace must be a directory")

@@ -12,6 +12,7 @@ from pathlib import Path
 from sqlalchemy.engine import make_url
 
 from . import engine, worker_tools
+from .config import response_limit
 from .extensions import Extensions
 from .hooks import HookGate, file_hooks
 from .journal import Journal
@@ -156,6 +157,7 @@ class CodingTools:
     ):
         self.show_details = approve is not console_approval
         self.args = args
+        self.max_turns = response_limit(args.max_turns)
         self.approve = approve
         self.workspace = workspace
         self.catalog = catalog
@@ -278,7 +280,7 @@ class CodingTools:
             model=model,
             tools=Reader(self),
             prompt=args["task"],
-            max_turns=min(8, self.args.max_turns),
+            max_turns=min(8, self.max_turns),
             instructions="Inspect the repository read-only and report evidence, paths and uncertainties.",
             on_event=record,
         )
@@ -379,7 +381,7 @@ class CodingTools:
                     else "",
                     images=[image] if image else None,
                     summary=conversation.summary,
-                    max_turns=self.args.max_turns,
+                    max_turns=self.max_turns,
                     on_event=report,
                     journal=self.journal,
                     steering=steering,

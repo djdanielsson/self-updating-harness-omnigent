@@ -137,7 +137,7 @@ class HostedPaneTest(unittest.IsolatedAsyncioTestCase):
                     "H2_API_KEY": "private",
                     "H2_MODEL": "base",
                     "H2_ALLOWED_MODELS": "base vendor/fast",
-                    "H2_MAX_TURNS": "36",
+                    "H2_MAX_TURNS": "100",
                 },
             ),
         ):
@@ -194,7 +194,7 @@ class HostedPaneTest(unittest.IsolatedAsyncioTestCase):
                     await expect(pane, "Selected vendor/fast")
                     await pane.send("/context")
                     screen = await expect(pane, "600 / 2,000 tokens (30%)")
-                    self.assertIn("36 model responses per request", screen)
+                    self.assertIn("100 model responses per request", screen)
                     await pane.send("/shell echo test")
                     screen = await expect(pane, "Exit 7")
                     self.assertIn("Shell worked", screen)

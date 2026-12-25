@@ -6,14 +6,12 @@ import os
 import re
 from collections.abc import Callable
 
-from .config import unique_properties
+from .config import DEFAULT_TURNS, unique_properties, validate_response_limit
 from .provider import ProviderError
 from .workspace import FILE_TOOLS, path_parts
 
 MAX_CONTEXT_BYTES = 256 * 1024
 MAX_CONTEXT_MESSAGES = 60
-DEFAULT_TURNS = 12
-MAX_TURNS = 60
 MAX_TOOL_CALLS = 3
 MAX_TOOL_ARGUMENT_BYTES = 32 * 1024
 MAX_TOOL_OUTPUT_BYTES = 12 * 1024
@@ -529,8 +527,7 @@ async def run_agent(
         raise ValueError("Prompt must contain text within the 32 KiB input limit.")
     if not _text(instructions, 16 * 1024):
         raise ValueError("Instructions must fit within the 16 KiB input limit.")
-    if type(max_turns) is not int or not 1 <= max_turns <= MAX_TURNS:
-        raise ValueError(f"Max turns must be an integer from 1 to {MAX_TURNS}.")
+    validate_response_limit(max_turns, "Max turns")
     if history is not None and not isinstance(history, list):
         raise ValueError("History must be a list of conversation messages.")
 

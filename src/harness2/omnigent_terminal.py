@@ -12,8 +12,9 @@ from urllib.parse import quote
 
 import httpx
 
+from .config import response_limit
 from .omnigent_commands import AGENT_COMMANDS
-from .omnigent_models import model_rows, response_limit, select_model
+from .omnigent_models import model_rows, select_model
 
 _LOG = logging.getLogger(__name__)
 _TASKS = set()

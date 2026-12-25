@@ -1,0 +1,3 @@
+# Save as ~/.config/harness2/config.toml or point H2_CONFIG at this file.
+[runtime]
+max_turns = 36
