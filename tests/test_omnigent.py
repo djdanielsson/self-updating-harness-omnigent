@@ -118,6 +118,65 @@ class OmnigentTest(unittest.IsolatedAsyncioTestCase):
             with self.assertRaisesRegex(ValueError, "different Omnigent session"):
                 await app.run_turn(req, ctx)
 
+    async def test_response_limit_is_independent_of_context_usage(self):
+        from omnigent.runtime.harnesses._scaffold import (
+            PolicyVerdictPayload,
+            TurnContext,
+        )
+        from omnigent.server.schemas import CreateResponseRequest
+
+        from omnigent.community.harness.harness2.app import Harness2App
+
+        env = {"H2_MODEL": "base", "H2_BASE_URL": "https://example.invalid"}
+        if binary := os.getenv("H2_NATIVE_CORE"):
+            env["H2_NATIVE_CORE"] = binary
+        request = CreateResponseRequest(model="agent", input="Inspect the harness.")
+        for limit in (None, "13"):
+            with self.subTest(limit=limit), patch.dict(os.environ, env, clear=True):
+                if limit:
+                    os.environ["H2_MAX_TURNS"] = limit
+                ctx = TurnContext(
+                    "response", asyncio.Queue(), asyncio.Event(), session_id="limits"
+                )
+                ctx.evaluate_policy = AsyncMock(
+                    return_value=PolicyVerdictPayload(action="POLICY_ACTION_ALLOW")
+                )
+                replies = [_tool("inspect") for _ in range(12)]
+                replies.append({"role": "assistant", "content": "Done"})
+                model = AsyncMock(side_effect=replies)
+                model.context_window = 1_000_000
+                model.last_usage = {
+                    "prompt_tokens": 47_900,
+                    "completion_tokens": 100,
+                    "total_tokens": 48_000,
+                }
+                with patch(
+                    "omnigent.community.harness.harness2.app.ChatModel",
+                    return_value=model,
+                ):
+                    result, _ = await Harness2App()._drive(request, ctx)
+                self.assertEqual(ctx.provider_usage["context_tokens"], 48_000)
+                self.assertEqual(model.await_count, 13 if limit else 12)
+                if limit:
+                    self.assertEqual(result["status"], "completed")
+                    self.assertEqual(result["text"], "Done")
+                else:
+                    self.assertEqual(result["status"], "blocked")
+                    self.assertIn(
+                        "response limit for this request (12/12)", result["text"]
+                    )
+
+    def test_response_limit_rejects_invalid_runner_settings(self):
+        from harness2.omnigent_models import response_limit
+
+        for value in ("", "0", "-1", "1.5", "61", "unlimited"):
+            with (
+                self.subTest(value=value),
+                patch.dict(os.environ, {"H2_MAX_TURNS": value}),
+                self.assertRaisesRegex(ValueError, "H2_MAX_TURNS"),
+            ):
+                response_limit()
+
     async def test_streaming_holds_text_until_full_response_policy(self):
         from omnigent.runtime.harnesses._scaffold import (
             PolicyVerdictPayload,

@@ -13,7 +13,7 @@ from urllib.parse import quote
 import httpx
 
 from .omnigent_commands import AGENT_COMMANDS
-from .omnigent_models import model_rows, select_model
+from .omnigent_models import model_rows, response_limit, select_model
 
 _LOG = logging.getLogger(__name__)
 _TASKS = set()
@@ -22,7 +22,7 @@ _HELP = {
     "/model": "[ID | number | default]   List or switch the shared model",
     "/models": "List configured models",
     "/session": "Show the session and current model",
-    "/status": "Show the session and current model",
+    "/status": "Show the session, model, context and response limit",
     "/context": "Show last token usage and context capacity",
     "/shell": "COMMAND   Run a one-shot workspace command (also !COMMAND)",
     "/changes": "Show Git status",
@@ -144,7 +144,10 @@ async def _local_command(client, base, session_id, writer, name, value):
         )
         if isinstance(window, int) and window > 0 and isinstance(total, int):
             label = f"{total:,} / {window:,} tokens ({total / window:.0%})"
-        return f"Session  {session_id}\nModel  {_current_model(info)}\nContext  {label}"
+        return (
+            f"Session  {session_id}\nModel  {_current_model(info)}\nContext  {label}\n"
+            f"Response limit  {response_limit()} model responses per request"
+        )
     return f"Unknown hosted command {name}. Use /help to list commands."
 
 

@@ -298,7 +298,11 @@ pub fn run(host: &mut impl Host, turn: Turn) -> Result<Value> {
         work.push(vec![assistant]);
     }
     Ok(blocked(
-        "Harness² reached the response limit before verified completion.",
+        format!(
+            "Harness² reached the model response limit for this request ({0}/{0}). \
+             Tool rounds count even when context remains. Completion is unverified.",
+            turn.max_turns
+        ),
         turn.max_turns,
     ))
 }

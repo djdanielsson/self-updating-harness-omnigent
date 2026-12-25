@@ -12,6 +12,7 @@ from .workspace import FILE_TOOLS, path_parts
 
 MAX_CONTEXT_BYTES = 256 * 1024
 MAX_CONTEXT_MESSAGES = 60
+DEFAULT_TURNS = 12
 MAX_TURNS = 60
 MAX_TOOL_CALLS = 3
 MAX_TOOL_ARGUMENT_BYTES = 32 * 1024
@@ -513,7 +514,7 @@ async def run_agent(
     instructions: str = "",
     history: list[dict] | None = None,
     summary: str = "",
-    max_turns: int = 12,
+    max_turns: int = DEFAULT_TURNS,
     on_event=None,
     journal=None,
     recovery: list[dict] | None = None,
@@ -788,6 +789,7 @@ async def run_agent(
 
     return _result(
         "blocked",
-        "Harness² reached the response limit before verified completion.",
+        f"Harness² reached the model response limit for this request ({max_turns}/{max_turns}). "
+        "Tool rounds count even when context remains. Completion is unverified.",
         max_turns,
     )
