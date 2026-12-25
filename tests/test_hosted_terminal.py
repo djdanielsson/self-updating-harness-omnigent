@@ -137,10 +137,12 @@ class HostedPaneTest(unittest.IsolatedAsyncioTestCase):
                     "H2_API_KEY": "private",
                     "H2_MODEL": "base",
                     "H2_ALLOWED_MODELS": "base vendor/fast",
-                    "H2_MAX_TURNS": "100",
+                    "XDG_CONFIG_HOME": root,
                 },
             ),
         ):
+            os.environ.pop("H2_MAX_TURNS", None)
+            os.environ.pop("H2_CONFIG", None)
             terminals = TerminalRegistry()
             registry = SessionResourceRegistry(terminals, Path(root))
             async with httpx.AsyncClient(
@@ -194,7 +196,10 @@ class HostedPaneTest(unittest.IsolatedAsyncioTestCase):
                     await expect(pane, "Selected vendor/fast")
                     await pane.send("/context")
                     screen = await expect(pane, "600 / 2,000 tokens (30%)")
-                    self.assertIn("100 model responses per request", screen)
+                    self.assertIn("Response limit  Unlimited", screen)
+                    with patch.dict(os.environ, {"H2_MAX_TURNS": "100"}):
+                        await pane.send("/status")
+                        await expect(pane, "100 model responses per request")
                     await pane.send("/shell echo test")
                     screen = await expect(pane, "Exit 7")
                     self.assertIn("Shell worked", screen)
@@ -274,9 +279,10 @@ class HostedModelPickerTest(unittest.IsolatedAsyncioTestCase):
                 include_usage=False,
             )
 
+        configured = ["base", "vendor/fast", *(f"vendor/model-{i}" for i in range(100))]
         env = {
             "H2_MODEL": "base",
-            "H2_ALLOWED_MODELS": "base vendor/fast vendor/fast bad!id",
+            "H2_ALLOWED_MODELS": " ".join([*configured, "vendor/fast", "bad!id"]),
             "H2_BASE_URL": "https://example.invalid",
             "H2_API_KEY": "private",
         }
@@ -298,7 +304,7 @@ class HostedModelPickerTest(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(result.llm_model, "base")
                     self.assertEqual(
                         [row.id for row in result.model_options],
-                        ["base", "vendor/fast"],
+                        configured,
                     )
                     self.assertNotIn("private", result.model_dump_json())
                     conv.model_override = "vendor/fast"

@@ -7,8 +7,6 @@ from pathlib import Path
 
 from .engine import validate_catalog
 
-DEFAULT_TURNS = 36
-
 
 def unique_properties(pairs: list[tuple[str, object]]) -> dict[str, object]:
     result = {}
@@ -32,7 +30,7 @@ def validate_response_limit(value, source: str) -> int:
     return value
 
 
-def response_limit(override: int | None = None) -> int:
+def response_limit(override: int | None = None) -> int | None:
     """Resolve the main request budget from the CLI, environment, or operator config."""
     if override is not None:
         return validate_response_limit(override, "--max-turns")
@@ -56,7 +54,7 @@ def response_limit(override: int | None = None) -> int:
     except FileNotFoundError:
         if explicit:
             raise ValueError(f"Harness² config file does not exist at {path}") from None
-        return DEFAULT_TURNS
+        return None
     except (OSError, ValueError) as exc:
         raise ValueError(f"Could not read Harness² TOML config at {path}") from exc
     runtime = config.get("runtime", {})
@@ -68,6 +66,6 @@ def response_limit(override: int | None = None) -> int:
         raise ValueError(
             f"Expected a [runtime] table with optional max_turns in {path}"
         )
-    return validate_response_limit(
-        runtime.get("max_turns", DEFAULT_TURNS), f"runtime.max_turns in {path}"
-    )
+    if "max_turns" not in runtime:
+        return None
+    return validate_response_limit(runtime["max_turns"], f"runtime.max_turns in {path}")

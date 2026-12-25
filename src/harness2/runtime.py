@@ -5,8 +5,9 @@ import json
 import os
 import re
 from collections.abc import Callable
+from itertools import count
 
-from .config import DEFAULT_TURNS, unique_properties, validate_response_limit
+from .config import unique_properties, validate_response_limit
 from .provider import ProviderError
 from .workspace import FILE_TOOLS, path_parts
 
@@ -438,8 +439,11 @@ def _initial_messages(
     system += (
         f"\n\nActive session digest: {digest}. Frozen: {frozen}."
         f" Approved check IDs: {_json(allowed)}."
-        f" Model response {turn} of {max_turns}."
     )
+    if max_turns is None:
+        system += f" Model response {turn}."
+    else:
+        system += f" Model response {turn} of {max_turns}."
     if pending_summary:
         system += (
             f"\n\nCompletion checks failed: {pending_summary}. "
@@ -512,7 +516,7 @@ async def run_agent(
     instructions: str = "",
     history: list[dict] | None = None,
     summary: str = "",
-    max_turns: int = DEFAULT_TURNS,
+    max_turns: int | None = None,
     on_event=None,
     journal=None,
     recovery: list[dict] | None = None,
@@ -527,7 +531,8 @@ async def run_agent(
         raise ValueError("Prompt must contain text within the 32 KiB input limit.")
     if not _text(instructions, 16 * 1024):
         raise ValueError("Instructions must fit within the 16 KiB input limit.")
-    validate_response_limit(max_turns, "Max turns")
+    if max_turns is not None:
+        validate_response_limit(max_turns, "Max turns")
     if history is not None and not isinstance(history, list):
         raise ValueError("History must be a list of conversation messages.")
 
@@ -586,7 +591,14 @@ async def run_agent(
         work.append([{"role": "user", "content": text}])
         return True
 
-    for turn in range(1, max_turns + 1):
+    for turn in count(1):
+        if max_turns is not None and turn > max_turns:
+            return _result(
+                "blocked",
+                f"Harness² reached the model response limit for this request ({max_turns}/{max_turns}). "
+                "Tool rounds count even when context remains. Completion is unverified.",
+                max_turns,
+            )
         try:
             snapshot = await tools.snapshot()
             if initial_snapshot is None:
@@ -783,10 +795,3 @@ async def run_agent(
             {"type": "repair", "checks": [receipt["name"] for receipt in pending]}
         )
         work.append([assistant])
-
-    return _result(
-        "blocked",
-        f"Harness² reached the model response limit for this request ({max_turns}/{max_turns}). "
-        "Tool rounds count even when context remains. Completion is unverified.",
-        max_turns,
-    )

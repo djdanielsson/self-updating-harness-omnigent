@@ -118,7 +118,7 @@ class OmnigentTest(unittest.IsolatedAsyncioTestCase):
             with self.assertRaisesRegex(ValueError, "different Omnigent session"):
                 await app.run_turn(req, ctx)
 
-    async def test_response_limit_is_independent_of_context_usage(self):
+    async def test_unlimited_by_default_and_configurable_response_limit(self):
         from omnigent.server.schemas import CreateResponseRequest
 
         from omnigent.community.harness.harness2.app import Harness2App
@@ -131,7 +131,7 @@ class OmnigentTest(unittest.IsolatedAsyncioTestCase):
             config = Path(root) / "config.toml"
             config.write_text("[runtime]\nmax_turns = 100\n", encoding="utf-8")
             env["XDG_CONFIG_HOME"] = root
-            for configured, expected in ((False, 36), (True, 100)):
+            for configured, expected in ((False, 101), (True, 100)):
                 with (
                     self.subTest(configured=configured),
                     patch.dict(os.environ, env, clear=True),
@@ -139,7 +139,7 @@ class OmnigentTest(unittest.IsolatedAsyncioTestCase):
                     if configured:
                         os.environ["H2_CONFIG"] = str(config)
                     await self._run_with_response_budget(
-                        Harness2App(), request, expected, configured
+                        Harness2App(), request, expected, completes=not configured
                     )
 
     async def _run_with_response_budget(self, app, request, expected, completes):
@@ -154,7 +154,7 @@ class OmnigentTest(unittest.IsolatedAsyncioTestCase):
         ctx.evaluate_policy = AsyncMock(
             return_value=PolicyVerdictPayload(action="POLICY_ACTION_ALLOW")
         )
-        replies = [_tool("inspect") for _ in range(99)]
+        replies = [_tool("inspect") for _ in range(100)]
         replies.append({"role": "assistant", "content": "Done"})
         model = AsyncMock(side_effect=replies)
         model.context_window = 1_000_000
@@ -175,7 +175,7 @@ class OmnigentTest(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(result["text"], "Done")
         else:
             self.assertEqual(result["status"], "blocked")
-            self.assertIn("response limit for this request (36/36)", result["text"])
+            self.assertIn("response limit for this request (100/100)", result["text"])
 
     def test_response_limit_rejects_invalid_runner_settings(self):
         from harness2.config import response_limit

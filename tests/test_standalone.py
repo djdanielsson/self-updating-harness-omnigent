@@ -72,8 +72,13 @@ class ResponseBudgetTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as root:
             config = Path(root) / "harness2" / "config.toml"
             config.parent.mkdir()
-            config.write_text("[runtime]\nmax_turns = 100\n", encoding="utf-8")
+            config.write_text("[runtime]\n", encoding="utf-8")
             with patch.dict(os.environ, {"XDG_CONFIG_HOME": root}, clear=True):
+                args = make_parser().parse_args(["tui", "--workspace", root])
+                workspace_settings(args)
+                self.assertIsNone(args.max_turns)
+
+                config.write_text("[runtime]\nmax_turns = 100\n", encoding="utf-8")
                 for command in (["run", "Inspect this project"], ["tui"]):
                     parser = make_parser()
                     args = parser.parse_args(command + ["--workspace", root])

@@ -113,7 +113,7 @@ Run from the desired checkout or pass `--workspace PATH`. Use a fresh session na
 
 - [File tools](docs/files.md) read, search and inspect Git by default. Add `--write` to enable file mutations. Use `--ask` for approval on every mutation.
 - To authorize checks, pass `--catalog /trusted/checks.json`. The model chooses from these IDs. The catalog maps IDs to commands and must stay outside writable workspaces. Reuse it when loading rules that require those checks.
-- A failing required check triggers at most one repair attempt, according to its rule. A failed or unverifiable completion exits nonzero. Use `--json` for structured output and `--max-turns` to override the default of 36 model responses per request. See the [shared TOML settings](docs/omnigent.md#response-limit-and-context-usage) for persistent configuration.
+- A failing required check triggers at most one repair attempt, according to its rule. A failed or unverifiable completion exits nonzero. Use `--json` for structured output and `--max-turns` to opt into a response cap per request. See the [shared TOML settings](docs/omnigent.md#response-limit-and-context-usage) for persistent configuration.
 - Use a disposable, isolated checkout for untrusted work. File tools send requested contents to the provider. Keep secrets outside the checkout. Approved programs may execute project code even with file editing disabled.
 
 ## Save a harness from the shell

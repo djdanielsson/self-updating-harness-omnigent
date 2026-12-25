@@ -280,7 +280,7 @@ class CodingTools:
             model=model,
             tools=Reader(self),
             prompt=args["task"],
-            max_turns=min(8, self.max_turns),
+            max_turns=min(8, self.max_turns) if self.max_turns is not None else 8,
             instructions="Inspect the repository read-only and report evidence, paths and uncertainties.",
             on_event=record,
         )

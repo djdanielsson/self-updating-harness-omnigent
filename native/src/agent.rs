@@ -18,7 +18,7 @@ pub struct Turn {
     pub history: Vec<Group>,
     pub recovery: Vec<Group>,
     pub schemas: Vec<Value>,
-    pub max_turns: usize,
+    pub max_turns: Option<usize>,
     pub budget_bytes: usize,
 }
 
@@ -146,7 +146,18 @@ pub fn run(host: &mut impl Host, turn: Turn) -> Result<Value> {
         prompt_with_images["content"] = json!(parts);
     }
 
-    for number in 1..=turn.max_turns {
+    let mut number = 0;
+    loop {
+        if turn.max_turns == Some(number) {
+            return Ok(blocked(
+                format!(
+                    "Harness² reached the model response limit for this request ({number}/{number}). \
+                     Tool rounds count even when context remains. Completion is unverified."
+                ),
+                number,
+            ));
+        }
+        number += 1;
         let prepared = host.request(
             "prepare",
             json!({
@@ -271,7 +282,7 @@ pub fn run(host: &mut impl Host, turn: Turn) -> Result<Value> {
                 json!({"status": "completed", "text": assistant["content"], "turns": number}),
             );
         }
-        if number == turn.max_turns
+        if turn.max_turns == Some(number)
             || pending.iter().any(|receipt| {
                 retries.get(&receipt.name).copied().unwrap_or(0) >= receipt.max_retries
             })
@@ -297,14 +308,6 @@ pub fn run(host: &mut impl Host, turn: Turn) -> Result<Value> {
         )?;
         work.push(vec![assistant]);
     }
-    Ok(blocked(
-        format!(
-            "Harness² reached the model response limit for this request ({0}/{0}). \
-             Tool rounds count even when context remains. Completion is unverified.",
-            turn.max_turns
-        ),
-        turn.max_turns,
-    ))
 }
 
 #[cfg(test)]

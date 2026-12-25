@@ -145,9 +145,13 @@ async def _local_command(client, base, session_id, writer, name, value):
         )
         if isinstance(window, int) and window > 0 and isinstance(total, int):
             label = f"{total:,} / {window:,} tokens ({total / window:.0%})"
+        limit = response_limit()
+        budget = (
+            "Unlimited" if limit is None else f"{limit} model responses per request"
+        )
         return (
             f"Session  {session_id}\nModel  {_current_model(info)}\nContext  {label}\n"
-            f"Response limit  {response_limit()} model responses per request"
+            f"Response limit  {budget}"
         )
     return f"Unknown hosted command {name}. Use /help to list commands."
 

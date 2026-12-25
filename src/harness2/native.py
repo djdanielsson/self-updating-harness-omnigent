@@ -285,7 +285,8 @@ async def run_native(binary, *, prompt, history, recovery, images, **kwargs):
                     and result.get("status") in {"completed", "blocked"}
                     and isinstance(result.get("text"), str)
                     and type(result.get("turns")) is int
-                    and 0 <= result["turns"] <= host.max_turns
+                    and result["turns"] >= 0
+                    and (host.max_turns is None or result["turns"] <= host.max_turns)
                 ):
                     return result
                 break
