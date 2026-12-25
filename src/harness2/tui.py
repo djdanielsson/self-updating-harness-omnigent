@@ -23,7 +23,7 @@ from textual.widgets import Collapsible, Markdown, Static, TextArea
 from . import worker_commands
 from .cli import draft_diff
 from .coding import CodingTools, attach, attach_image
-from .conversation import Conversation
+from .conversation import Conversation, configured_context_window, conversation_bytes
 from .demo import demonstrate
 from .management import manage
 from .models import (
@@ -46,8 +46,6 @@ from .terminal_ui import (
     ContextUsage,
     TerminalSettings,
     clipboard_image,
-    configured_context_window,
-    conversation_bytes,
     file_reference,
     file_reference_at,
     match_files,

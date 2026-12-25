@@ -1,12 +1,28 @@
 """Durable standalone conversation and the bounded context shared by CLI and TUI."""
 
 import json
+import os
 
 from .compression import summarize
 from .runtime import MAX_CONTEXT_BYTES, MAX_CONTEXT_MESSAGES
 from .store import Store
 
 PAGE_SIZE = MAX_CONTEXT_MESSAGES // 2
+
+
+def configured_context_window() -> int | None:
+    try:
+        window = int(os.getenv("H2_CONTEXT_WINDOW", "0"))
+    except ValueError:
+        return None
+    return window if 1 <= window <= 1_000_000_000 else None
+
+
+def conversation_bytes(messages: list[dict], summary: str) -> int:
+    """Approximate request bytes from the conversation material we can see."""
+    if summary:
+        messages = [{"role": "assistant", "content": summary}, *messages]
+    return len(json.dumps(messages, separators=(",", ":"))) if messages else 0
 
 
 class Conversation:

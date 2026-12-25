@@ -1,7 +1,6 @@
 """Settings, context meter, file completion and clipboard support."""
 
 import asyncio
-import json
 import os
 import re
 import shutil
@@ -171,21 +170,6 @@ def match_files(paths: list[str], query: str) -> list[str]:
         if (score := _path_score(path.casefold(), needle)) is not None
     )
     return [path for _, path in nsmallest(40, scores)]
-
-
-def configured_context_window() -> int | None:
-    try:
-        window = int(os.getenv("H2_CONTEXT_WINDOW", "0"))
-    except ValueError:
-        return None
-    return window if 1 <= window <= 1_000_000_000 else None
-
-
-def conversation_bytes(messages: list[dict], summary: str) -> int:
-    """Approximate request bytes from the conversation material we can see."""
-    if summary:
-        messages = [{"role": "assistant", "content": summary}, *messages]
-    return len(json.dumps(messages, separators=(",", ":"))) if messages else 0
 
 
 @dataclass(frozen=True)

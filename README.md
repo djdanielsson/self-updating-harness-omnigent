@@ -4,6 +4,8 @@ Harness² runs its own model and tool loop. Run `h2` to open a full-screen termi
 
 The model can change its private draft while it works. It can add checks for changed paths, write project guidance, change how much conversation it keeps and request a planning step. It can also add [skills, workflows and hooks](docs/learning.md) built from approved checks and guidance. Harness² validates each change, applies it on the next model request and checks the workspace before accepting completion. You decide what to save and which version future sessions inherit.
 
+On the `rust-runtime` branch, the [native terminal guide](docs/native.md) shows how to build the Ratatui terminal and use the Rust loop with standalone Harness² or Omnigent.
+
 ## Open the terminal
 
 Use Python 3.11 or newer, Git and a POSIX environment such as Linux or macOS. From the repository root, run
