@@ -45,6 +45,10 @@ Try “Review @README.md and find the test suite. Ask before running it.” Type
 
 [Terminal shortcuts, themes and clipboard](docs/terminal-ui.md) · [Worktrees, forks and rewind](docs/timeline.md) · [Shell jobs and approvals](docs/shell.md)
 
+### Built-in todo tracker
+
+Ask the model to “Track the migration as todos and update each step as you work.” The `todo` tool is available from the first prompt. The terminal shows progress above the editor. Type `/todo` for the [full checklist](docs/terminal-ui.md#track-todos), or use `/todo add Run the migration tests` to add a step yourself.
+
 ### Parallel coding and context usage
 
 Open a Git checkout with `h2 --write --workers 2`. Start a task with `/worker Add a regression test for empty input`, then keep working. Use `/workers` to find the ID, `/review ID` to read the diff and `/merge ID` to approve it. Each [isolated worker](docs/workers.md) starts from committed HEAD. Proposals survive a restart.
@@ -74,7 +78,9 @@ Type `/` to open the command list. The arrow keys select a command and Tab compl
 | `/context`, `/image PATH` | Inspect usage or attach a PNG or JPEG to the next message |
 | `/queue TASK`, `/steer MESSAGE` | Schedule a follow-up or correct the active task |
 | `/harness help` | Manage versions, evaluate, import, export, freeze and roll back |
-| `/plan on`, `/plan off`, `/tasks` | Plan with read-only tools and edit a persistent checklist |
+| `/plan on`, `/plan off` | Enter or leave read-only planning |
+| `/todo`, `/tasks` | View the same saved checklist in planning and coding modes |
+| `/todo add TEXT`, `/todo start N`, `/todo done N` | Add a task, mark it in progress or complete it |
 | `/search TEXT`, `/timeline` | Search this project's conversations or inspect turn numbers |
 | `/new --worktree`, `/worktree` | Start an isolated Git checkout or display the active path |
 | `/shell COMMAND`, `/bg COMMAND`, `/jobs`, `/log ID`, `/stop ID` | Use persistent Bash and manage background jobs |

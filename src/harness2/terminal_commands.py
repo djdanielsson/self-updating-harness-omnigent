@@ -13,7 +13,8 @@ from .timeline import rewind_session
 COMMANDS = {
     **worker_commands.COMMANDS,
     "/plan": "[on|off|TASK]   Toggle read-only planning or plan a task",
-    "/tasks": "[add|edit|done|open|remove|clear]   Review or update the checklist",
+    "/todo": "[add TEXT|start N|done N|open N|edit N TEXT|remove N|clear]   Track progress",
+    "/tasks": "Alias for /todo",
     "/search": "TEXT   Find prompts and answers across this project",
     "/timeline": "[BEFORE]   Browse turn numbers for forks and rewinds",
     "/fork": "[ID] [--at TURN] [--worktree]   Branch through a turn",
@@ -114,7 +115,7 @@ async def run_command(app, name, value):
         app.line(tools.plan.render())
         if value not in ("", "on", "off"):
             await app.run_prompt(value)
-    elif name == "/tasks":
+    elif name in {"/tasks", "/todo"}:
         app.line(tools.plan.edit(value))
     elif name == "/search":
         app.line(search(app.store, app.project, value))

@@ -6,7 +6,7 @@ Start with `h2 --project myapp` after [setting a model](providers.md). Read-only
 
 Enter `/plan TASK` or `/plan on`. The model can inspect files and Git, and write a task list. In this mode it has no file mutations, shell commands, project checks, extensions, subagents or harness proposals. Finishing a planning response records a discussion. It does not verify the implementation. Leave planning with `/plan off` before asking for changes. The mode and checklist survive resume, and `/clear` resets them.
 
-Review `/tasks` and change it with `/tasks add TEXT`, `/tasks edit N TEXT`, `/tasks done N`, `/tasks open N`, `/tasks remove N` or `/tasks clear`. The agent can update progress on an existing checklist. Task statuses are advisory. Completion checks run independently in coding mode.
+Use [`/todo` or `/tasks`](terminal-ui.md#track-todos) to view and edit the checklist. The model can start tracking from the first prompt with the `todo` tool. Its actions are `list`, `add`, `start`, `done`, `open`, `edit` and `remove`. For example, `{"action":"add","texts":["Fix the parser","Run tests"]}` adds two items together. Use `{"action":"start","item":2}` to mark the second item in progress. Task statuses are advisory. Completion checks run independently in coding mode.
 
 ## Control the work
 

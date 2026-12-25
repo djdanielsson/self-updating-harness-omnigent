@@ -345,6 +345,8 @@ async def run_task(args: argparse.Namespace, store: Store) -> bool:
     if tools.journal.data["usage"]:
         result["usage"] = tools.journal.data["usage"]
     if args.json:
+        if tools.plan.items:
+            result["todos"] = tools.plan.snapshot(bounded=False)
         print(
             json.dumps(
                 {

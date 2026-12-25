@@ -241,6 +241,7 @@ class HarnessApp(App):
     Markdown MarkdownFence { background: $surface; margin: 0; padding: 0 1; }
     Markdown MarkdownH1, Markdown MarkdownH2 { border: none; padding: 0; color: $primary; }
     #choices { margin: 0 2; padding: 0 1; height: auto; max-height: 40%; background: $surface; }
+    #todos { margin: 0 2; height: 1; text-wrap: nowrap; text-overflow: ellipsis; color: $primary; }
     #activity-bar { margin: 0 2; height: 1; }
     #activity { height: 1; width: 1fr; color: $primary; }
     #entry { margin: 0 1; height: auto; border-top: solid $primary 45%;
@@ -389,6 +390,7 @@ class HarnessApp(App):
             )
             yield Static(id="pin", markup=False)
         yield VerticalScroll(id="chat", can_focus=False)
+        yield Static(id="todos", markup=False)
         yield Static(id="choices", markup=False)
         with Horizontal(id="activity-bar"):
             yield Static(id="activity", markup=False)
@@ -485,7 +487,14 @@ class HarnessApp(App):
         name = self.args.project or self.workspace.name
         self.line(f"{name}  ·  {s['mode']}  ·  {s['session_id']}", "note message")
 
+    def refresh_todos(self) -> None:
+        row = self.query_one("#todos", Static)
+        progress = self.tools.plan.progress()
+        row.display = bool(progress)
+        row.update(_plain(progress))
+
     def refresh_status(self) -> None:
+        self.refresh_todos()
         s = self.snapshot
         pin = s["version"] + (" *" if s["spec"] != s["base_spec"] else "")
         if s["frozen"]:
@@ -765,7 +774,9 @@ class HarnessApp(App):
             self.submit()
 
     def open_sessions(self) -> None:
-        sessions = self.tools.workers.picker(self.project)
+        sessions = self.tools.plan.include_todo_sessions(
+            self.project, self.tools.workers.picker(self.project)
+        )
         if not sessions:
             self.line("No saved conversations for this project yet.")
             return
@@ -930,6 +941,10 @@ class HarnessApp(App):
                 return
         if self.job:
             name, _, value = prompt.partition(" ")
+            if name in {"/todo", "/tasks"} and value.strip() in {"", "list"}:
+                self.line(self.tools.plan.render())
+                self.enter_text("")
+                return
             if name in worker_commands.LIVE:
                 try:
                     worker_commands.live(self, name, value.strip())
@@ -956,9 +971,13 @@ class HarnessApp(App):
             return
         if not prompt:
             return
-        if self.choices and prompt not in _COMMANDS and prompt.startswith("/"):
-            self.complete()
-            return
+        # TextArea change notifications can trail a pasted command and Enter.
+        # Complete only a partial name using the current editor contents.
+        if prompt.startswith("/") and " " not in prompt and prompt not in _COMMANDS:
+            self.update_choices(self.editor)
+            if self.choices:
+                self.complete()
+                return
         self.prompts = [*self.prompts[-99:], prompt]
         self.position = len(self.prompts)
         self.enter_text("")
@@ -1250,6 +1269,8 @@ class HarnessApp(App):
         elif kind == "tool":
             self.drop_preview()
             self.activity = event["name"]
+            if event["name"] in {"todo", "update_plan"}:
+                return
             key = event.get("call_id") or (event["name"], event.get("path"))
             label = (event["name"] + "  " + event.get("path", "")).rstrip()
             self.tool_rows.setdefault(key, []).append(self.tool_row(label))
@@ -1260,6 +1281,18 @@ class HarnessApp(App):
                 label += "  " + path
             if error := event.get("error"):
                 label += "  ·  " + error
+            if ok and event["name"] in {"todo", "update_plan"}:
+                self.refresh_todos()
+                plan = self.tools.plan
+                label = f"Todos  {plan.completed}/{len(plan.items)} done"
+                last = self.chat.children[-1] if self.chat.children else None
+                if isinstance(last, ToolResult) and last.has_class("todo-list"):
+                    row = last
+                else:
+                    row = self.tool_row(label)
+                    row.add_class("todo-list")
+                row.finish(label, plan.render(), ok=True)
+                return
             if ok and event["name"] in {"propose_patch", "revert"}:
                 label += "  ·  /diff to review"
             key = event.get("call_id") or (event["name"], event.get("path"))

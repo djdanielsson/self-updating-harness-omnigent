@@ -33,6 +33,7 @@ from harness2.runtime import (
 )
 from harness2.session_api import SessionAPI
 from harness2.sessions import MemorySession
+from harness2.todos import TodoList, todo_schema
 from harness2.workspace import WorkspaceTools
 
 _SESSION_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,127}")
@@ -230,6 +231,7 @@ class OmnigentTools:
         workspace: WorkspaceTools,
         schemas: list[dict],
         gate: HookGate | None = None,
+        todos: TodoList | None = None,
     ):
         self.gate = gate or HookGate()
         self.ctx = ctx
@@ -249,6 +251,9 @@ class OmnigentTools:
             for tool in _normalize_tool_schemas(schemas)
             if tool["name"] not in self.local
         }
+        self.todos = todos if todos is not None else TodoList()
+        if "todo" not in self.upstream:
+            self.local["todo"] = todo_schema()
         self.denials: dict[tuple[str, str], str] = {}
 
     def schemas(self) -> list[dict]:
@@ -373,7 +378,10 @@ class OmnigentTools:
         }
         _emit_item(self.ctx, item)
         try:
-            result = await self.workspace.call(name, authorized)
+            if name == "todo":
+                result = self.todos.todo(authorized)
+            else:
+                result = await self.workspace.call(name, authorized)
         except (OSError, RuntimeError, ValueError):
             result = {"error": "Harness² could not complete the local tool."}
         verdict, allowed = await _authorize(
@@ -599,6 +607,7 @@ class Harness2App(HarnessApp):
         self._session_id: str | None = None
         self._memory: MemorySession | None = None
         self._gate = HookGate()
+        self._todos = TodoList()
 
     def _session(self, session_id: str, catalog: dict) -> SessionAPI | MemorySession:
         url = os.environ.get("H2_URL")
@@ -703,7 +712,12 @@ class Harness2App(HarnessApp):
                 workspace=workspace, catalog=catalog, session=session, files=False
             )
             tools = OmnigentTools(
-                ctx, request.model or "harness2", work, request.tools or [], self._gate
+                ctx,
+                request.model or "harness2",
+                work,
+                request.tools or [],
+                self._gate,
+                self._todos,
             )
             history, prompt, images = _messages(request.input)
 

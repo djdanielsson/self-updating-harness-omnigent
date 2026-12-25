@@ -37,6 +37,8 @@ On resume, Omnigent supplies the earlier transcript. Harness² restores recent t
 3. Set `H2_CATALOG` to the protected runner catalog for checks. The spawn builder passes the resolved workspace. `H2_WORKSPACE` is a fallback when the runner has no working directory override. Checks run in the runner process environment with a restricted child environment. Use a runner isolated at the container or VM level. The adapter rejects nonempty catalogs under an additional inner Omnigent sandbox because the check subprocess would run outside that boundary.
 4. On the controller, use `h2 diff SESSION_ID`, `h2 show SESSION_ID`, `h2 save` and `h2 promote` as in the [standalone example](../README.md#save-a-harness-from-the-shell). For a clean comparison, provision another Omnigent session and bind it with `--clean --frozen`.
 
+The built-in `todo` tool tracks work across turns on the same session-bound runner. Omnigent evaluates calls and results through its tool policy. If the upstream agent supplies a tool named `todo`, that tool takes precedence. The built-in list lives in runner memory and resets when the runner is replaced, including on pod replacement.
+
 The model can retrieve saved skill guidance with `use_skill`. With an approved catalog, it can run the checks in a saved workflow using `run_workflow`. Workflow and completion checks honor Omnigent tool policy.
 
 ## Podman and K3s

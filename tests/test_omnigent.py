@@ -476,3 +476,62 @@ class OmnigentTest(unittest.IsolatedAsyncioTestCase):
                 for call in ctx.evaluate_policy.await_args_list
             )
         )
+
+    async def test_todos_span_turns_and_obey_runner_policy(self):
+        from omnigent.runtime.harnesses._scaffold import (
+            PolicyVerdictPayload,
+            TurnContext,
+        )
+        from omnigent.server.schemas import CreateResponseRequest
+
+        from omnigent.community.harness.harness2.app import Harness2App
+
+        ctx = TurnContext(
+            "response", asyncio.Queue(), asyncio.Event(), session_id="todo_session"
+        )
+        ctx.dispatch_tool = AsyncMock()
+        results = []
+
+        async def policy(evaluation_id, phase, data):
+            if phase == "PHASE_TOOL_CALL" and data["arguments"].get("action") == "done":
+                return PolicyVerdictPayload(action="POLICY_ACTION_DENY")
+            if phase == "PHASE_TOOL_RESULT":
+                results.append(data["result"])
+            return PolicyVerdictPayload(action="POLICY_ACTION_ALLOW")
+
+        ctx.evaluate_policy = policy
+        request = CreateResponseRequest(model="agent", input="Track this task.")
+        app = Harness2App()
+        finish = {"role": "assistant", "content": "Tracked."}
+        model = AsyncMock(
+            side_effect=[
+                _tool("todo", action="add", text="Check receipts"),
+                finish,
+                _tool("todo", action="done", item=1),
+                _tool("todo", action="list"),
+                finish,
+            ]
+        )
+        model.last_usage = None
+        with (
+            patch.dict(
+                os.environ,
+                {"H2_MODEL": "fixture", "H2_BASE_URL": "https://example.invalid/v1"},
+                clear=True,
+            ),
+            patch(
+                "omnigent.community.harness.harness2.app.ChatModel", return_value=model
+            ),
+        ):
+            await app.run_turn(request, ctx)
+            await app.run_turn(request, ctx)
+        ctx.dispatch_tool.assert_not_called()
+        self.assertIn(
+            "todo", {t["function"]["name"] for t in model.await_args_list[0].args[1]}
+        )
+        self.assertEqual(len(results), 2)
+        self.assertEqual(results[0], results[1])
+        self.assertEqual(
+            results[1]["items"],
+            [{"item": 1, "text": "Check receipts", "status": "pending"}],
+        )

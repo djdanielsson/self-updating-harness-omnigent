@@ -38,6 +38,12 @@ class TerminalInputTests(unittest.TestCase):
                 proc.expect_exact("Enter send")
                 proc.send("/tasks add batch-input-check\r")
                 proc.expect_exact("1. [ ] batch-input-check")
+                proc.expect_exact("Next 1")
+                proc.send("/todo start 1\r")
+                proc.expect_exact("1. [>] batch-input-check")
+                proc.expect_exact("Doing 1")
+                proc.send("/todo done 1\r")
+                proc.expect_exact("All done")
                 proc.send("/quit\r")
                 proc.expect(pexpect.EOF)
             finally:

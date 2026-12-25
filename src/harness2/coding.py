@@ -23,6 +23,7 @@ from .runtime import run_agent
 from .sessions import LocalSession
 from .shell import SHELL_TOOLS, ShellManager, validate_shell_call
 from .timeline import workspace_write_guard
+from .todos import todo_schema
 from .worker_pool import WorkerPool
 from .workspace import _WRITES, WorkspaceTools
 
@@ -197,8 +198,8 @@ class CodingTools:
 
     def schemas(self):
         if self.plan.enabled:
-            return [*Reader(self).schemas(), self.plan.schema()]
-        schemas = self.files.schemas()
+            return [*Reader(self).schemas(), self.plan.schema(), todo_schema()]
+        schemas = [*self.files.schemas(), todo_schema()]
         if self.plan.items:
             schemas.append(self.plan.schema())
         for item in schemas:
@@ -283,6 +284,8 @@ class CodingTools:
         )
 
     async def call(self, name, args):
+        if name == "todo":
+            return self.plan.todo(args)
         if name == "update_plan" and (self.plan.enabled or self.plan.items):
             return self.plan.update(args)
         if self.plan.enabled:
@@ -368,7 +371,9 @@ class CodingTools:
                     tools=self,
                     prompt=prompt,
                     history=history,
-                    reference="\n".join(filter(None, [context, self.plan.context()])),
+                    reference=lambda: "\n".join(
+                        filter(None, [self.plan.context(), context])
+                    ),
                     instructions="Read-only plan mode. Inspect and use update_plan to prepare a checklist. No implementation or verification."
                     if self.plan.enabled
                     else "",
