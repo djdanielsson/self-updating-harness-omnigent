@@ -204,11 +204,13 @@ _SESSION_TOOLS = {
     ),
     "propose_patch": (
         (
-            "Update the private adaptive draft with schema 1 and the current base digest. Include "
-            "add_rules, policy, or both. Policy accepts guidance, context_messages (4 to 60), "
-            "and planning ('direct' or 'plan_first'). Each added rule has id, when with "
-            "changed_paths, before='finish', actions listing approved {'check': ID} entries, "
-            "and on_failure with return_to='repair', max_retries 0 or 1, and exhausted='report_blocked'."
+            "Update the private adaptive draft. The patch object needs \"schema\": 1 and "
+            "\"base\" set to the current digest string returned by inspect (no other key "
+            "replaces it). Include add_rules, policy, or both. Policy accepts guidance, "
+            "context_messages (4 to 60), and planning ('direct' or 'plan_first'). Each added "
+            "rule has id, when with changed_paths, before='finish', actions listing approved "
+            "{'check': ID} entries, and on_failure with return_to='repair', max_retries 0 or 1, "
+            "and exhausted='report_blocked'."
         ),
         {"patch": {"type": "object"}},
         ["patch"],

@@ -478,6 +478,38 @@ class OmnigentTest(unittest.IsolatedAsyncioTestCase):
                         self.assertIn("error", outcome)
                         run.assert_not_awaited()
 
+    async def test_local_tool_validation_error_is_reported(self):
+        from omnigent.runtime.harnesses._scaffold import (
+            PolicyVerdictPayload,
+            TurnContext,
+        )
+
+        from harness2.sessions import MemorySession
+        from omnigent.community.harness.harness2.app import (
+            OmnigentTools,
+            OmnigentWorkspace,
+        )
+
+        ctx = TurnContext(
+            "response", asyncio.Queue(), asyncio.Event(), session_id="session"
+        )
+        ctx.evaluate_policy = AsyncMock(
+            return_value=PolicyVerdictPayload(action="POLICY_ACTION_ALLOW")
+        )
+        workspace = OmnigentWorkspace(
+            workspace=Path.cwd(),
+            catalog={},
+            session=MemorySession([]),
+            files=False,
+        )
+        tools = OmnigentTools(ctx, "agent", workspace, [])
+        outcome = await tools.call(
+            "propose_patch",
+            {"patch": {"schema": 1, "base_digest": "0" * 64}},
+        )
+        self.assertIn("base", outcome["error"])
+        self.assertNotIn("could not complete the local tool", outcome["error"])
+
     async def test_upstream_write_is_gated_by_the_matching_file_hook(self):
         from omnigent.runtime.harnesses._scaffold import (
             PolicyVerdictPayload,

@@ -383,7 +383,18 @@ class OmnigentTools:
                 result = self.todos.todo(authorized)
             else:
                 result = await self.workspace.call(name, authorized)
-        except (OSError, RuntimeError, ValueError):
+        except ValueError as exc:
+            # Surface validation messages (e.g. a malformed propose_patch or a
+            # stale base digest): the model can only retry correctly if it sees
+            # what the local tool rejected. Workspace path errors are already
+            # rewritten to fixed strings in workspace.py, so nothing private
+            # from the filesystem leaks through here.
+            message = str(exc).strip()
+            result = {
+                "error": message[:_MAX_TOOL_OUTPUT]
+                or "Harness² could not complete the local tool."
+            }
+        except (OSError, RuntimeError):
             result = {"error": "Harness² could not complete the local tool."}
         verdict, allowed = await _authorize(
             self.ctx,
