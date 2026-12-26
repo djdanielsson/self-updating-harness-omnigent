@@ -10,6 +10,29 @@ from threading import Event
 from time import monotonic
 
 
+_SAFE_ENV = (
+    "HOME",
+    "TMPDIR",
+    "LANG",
+    "SSL_CERT_FILE",
+    "SSL_CERT_DIR",
+    "REQUESTS_CA_BUNDLE",
+    "CURL_CA_BUNDLE",
+    "UV_CACHE_DIR",
+    "XDG_CACHE_HOME",
+)
+
+
+def _environment(extra: dict[str, str] | None = None) -> dict[str, str]:
+    environment = {"PATH": os.getenv("PATH", os.defpath), "LC_ALL": "C"}
+    for name in _SAFE_ENV:
+        if value := os.getenv(name):
+            environment[name] = value
+    if extra:
+        environment.update(extra)
+    return environment
+
+
 def execute(
     argv: list[str],
     directory: Path,
@@ -18,6 +41,7 @@ def execute(
     *,
     capture: bool = True,
     limit: int = 8192,
+    env: dict[str, str] | None = None,
 ) -> tuple[int | None, str]:
     """Drain output while running, retaining only its tail. Never inherit credentials."""
     deadline = monotonic() + timeout
@@ -29,7 +53,7 @@ def execute(
                 cwd=directory,
                 stdin=subprocess.DEVNULL,
                 shell=False,
-                env={"PATH": os.getenv("PATH", os.defpath), "LC_ALL": "C"},
+                env=_environment(env),
                 stdout=subprocess.PIPE if capture else subprocess.DEVNULL,
                 stderr=subprocess.STDOUT,
                 start_new_session=os.name == "posix",

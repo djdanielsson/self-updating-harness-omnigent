@@ -2,3 +2,12 @@
 [runtime]
 # Uncomment to set a response cap for each request.
 # max_turns = 100
+
+[checks]
+# Defaults are 120 seconds per check and 600 seconds per plan.
+# timeout = 120
+# plan_timeout = 600
+
+# Extra environment variables for approved checks (credentials are never inherited).
+# [checks.env]
+# UV_CACHE_DIR = "/var/cache/uv"

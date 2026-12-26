@@ -203,6 +203,48 @@ class WorkspaceFilesTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("Unrelated guidance", text)
         self.assertEqual(await self.build_tools(files=False).instructions("@src"), "")
 
+    async def test_instructions_include_claudemd_and_full_agents_file(self):
+        lines = [f"agent line {number}" for number in range(1, 651)]
+        lines.append("LAST_AGENT_MARKER")
+        self.write("AGENTS.md", "\n".join(lines) + "\n")
+        self.write("CLAUDE.md", "CONSTITUTION_MARKER\n")
+        self.write("src/AGENTS.md", "Nested agents marker\n")
+        self.write("src/CLAUDE.md", "Nested claude marker\n")
+        text = await self.tools.instructions("@src/module.py")
+        self.assertIn("LAST_AGENT_MARKER", text)
+        self.assertIn("CONSTITUTION_MARKER", text)
+        self.assertIn("Nested agents marker", text)
+        self.assertIn("Nested claude marker", text)
+        self.assertLess(text.index("### AGENTS.md"), text.index("### CLAUDE.md"))
+        self.assertLess(text.index("### CLAUDE.md"), text.index("### src/AGENTS.md"))
+
+    async def test_agents_directory_is_readable_but_protected_names_remain_blocked(self):
+        self.write(".agents/skills/demo/SKILL.md", "Follow the demo skill.\n")
+        self.write(".env", "SECRET=not-for-tools\n")
+        result = await self.tools.call(
+            "read_file", {"path": ".agents/skills/demo/SKILL.md"}
+        )
+        self.assertEqual(result["content"], "Follow the demo skill.\n")
+        with self.assertRaisesRegex(ValueError, "protected"):
+            await self.tools.call("read_file", {"path": ".env"})
+
+    async def test_symlinked_directories_resolve_only_inside_the_workspace(self):
+        self.write(".agents/skills/demo/SKILL.md", "Symlinked skill.\n")
+        (self.workspace / ".claude").mkdir()
+        (self.workspace / ".claude" / "skills").symlink_to(
+            "../.agents/skills", target_is_directory=True
+        )
+        result = await self.tools.call(
+            "read_file", {"path": ".claude/skills/demo/SKILL.md"}
+        )
+        self.assertEqual(result["content"], "Symlinked skill.\n")
+        outside = self.workspace.parent / "outside"
+        outside.mkdir()
+        (outside / "secret.txt").write_text("outside\n", encoding="utf-8")
+        (self.workspace / "escape").symlink_to(outside, target_is_directory=True)
+        with self.assertRaisesRegex(ValueError, "outside the workspace"):
+            await self.tools.call("read_file", {"path": "escape/secret.txt"})
+
     def git(self, *arguments):
         subprocess.run(
             ["git", "-C", str(self.workspace), *arguments],

@@ -33,6 +33,7 @@ MAX_READ_BYTES = 24_000
 MAX_DIRECTORY_ENTRIES = 200
 MAX_DIRECTORY_SCAN = 4096
 MAX_READ_LINES = 500
+MAX_INSTRUCTION_BYTES = 64 * 1024
 MAX_EDIT_FILES = 8
 MAX_SEARCH_BYTES = 8 * MAX_FILE_BYTES
 _TOOL_OUTPUT_BUDGET = 10_000
@@ -57,7 +58,6 @@ _IGNORED_DIRECTORIES = frozenset(
 )
 _BLOCKED_NAMES = frozenset(
     {
-        ".agents",
         ".aws",
         ".codex",
         ".docker",
@@ -561,15 +561,55 @@ class WorkspaceTools:
 
     @contextmanager
     def _directory(self, parts: list[str]) -> Iterator[int]:
+        resolved = self._resolve_directory(parts)
         directory = os.open(self._workspace, _DIRECTORY_FLAGS)
         try:
-            for part in parts:
+            for part in resolved:
                 child = os.open(part, _DIRECTORY_FLAGS, dir_fd=directory)
                 os.close(directory)
                 directory = child
             yield directory
         finally:
             os.close(directory)
+
+    def _resolve_directory(self, parts: list[str]) -> list[str]:
+        """Resolve in-workspace directory symlinks without escaping the workspace."""
+        pending = list(parts)
+        resolved: list[str] = []
+        hops = 0
+        while pending:
+            part = pending.pop(0)
+            candidate = self._workspace.joinpath(*resolved, part)
+            if not candidate.is_symlink():
+                resolved.append(part)
+                continue
+            hops += 1
+            if hops > 40:
+                raise ValueError("workspace path has too many symlink levels")
+            try:
+                target = os.readlink(candidate)
+            except OSError:
+                raise ValueError("workspace symlink could not be read") from None
+            if os.path.isabs(target):
+                destination = Path(os.path.normpath(target))
+            else:
+                destination = Path(os.path.normpath(candidate.parent / target))
+            try:
+                relative = destination.relative_to(self._workspace)
+            except ValueError:
+                raise ValueError(
+                    "workspace symlink target is outside the workspace"
+                ) from None
+            if destination == self._workspace:
+                raise ValueError(
+                    "workspace symlink target must not resolve to the workspace root"
+                )
+            target_parts = list(relative.parts)
+            if any(not _component_allowed(item) for item in target_parts):
+                raise ValueError("workspace symlink target is protected")
+            pending = target_parts + pending
+            resolved = []
+        return resolved
 
     def _walk(self, parts: list[str], scan: _Scan) -> Iterator[list[str]]:
         if parts:
@@ -1320,32 +1360,59 @@ class WorkspaceTools:
                 with self._directory(parts[:-1]) as directory:
                     info = os.stat(parts[-1], dir_fd=directory, follow_symlinks=False)
                     is_dir = stat.S_ISDIR(info.st_mode)
-            except OSError:
+            except (OSError, ValueError):
                 is_dir = False
             if not is_dir:
                 references["/".join(parts)] = None
             for depth in range(1, len(parts) + int(is_dir)):
                 parents[tuple(parts[:depth])] = None
         sections = []
-        remaining = MAX_READ_BYTES
-        files = {"/".join((*parts, "AGENTS.md")): None for parts in parents}
+        remaining = MAX_INSTRUCTION_BYTES
+        files: dict[str, None] = {}
+        for parts in parents:
+            for name in ("AGENTS.md", "CLAUDE.md"):
+                files["/".join((*parts, name))] = None
         for path in files | references:
-            try:
-                data = self._read_file(path)
-            except (OSError, ValueError):
-                continue
-            content = data["content"]
-            if content.strip():
-                text = f"### {path}\n{content.rstrip()}\n"
-                encoded = text.encode("utf-8")
-                if len(encoded) > remaining or data["truncated"]:
-                    sections.append(
-                        encoded[:remaining].decode("utf-8", errors="ignore")
+            if remaining <= 0:
+                sections.append("[Workspace references truncated]")
+                break
+            chunks = []
+            start_line = 1
+            file_truncated = False
+            while True:
+                try:
+                    data = self._read_file(
+                        path, start_line=start_line, max_lines=MAX_READ_LINES
                     )
-                    sections.append("[Workspace references truncated]")
+                except (OSError, ValueError):
+                    chunks = []
                     break
-                sections.append(text)
-                remaining -= len(encoded)
+                chunks.append(data["content"])
+                following = data["next_line"]
+                if following is None or data["partial_line"]:
+                    break
+                if sum(len(chunk.encode("utf-8")) for chunk in chunks) >= remaining:
+                    file_truncated = True
+                    break
+                if following <= start_line:
+                    file_truncated = True
+                    break
+                start_line = following
+            if not chunks:
+                continue
+            content = "".join(chunks)
+            if not content.strip():
+                continue
+            text = f"### {path}\n{content.rstrip()}\n"
+            encoded = text.encode("utf-8")
+            if len(encoded) > remaining or file_truncated:
+                sections.append(
+                    encoded[:remaining].decode("utf-8", errors="ignore")
+                )
+                sections.append("[Workspace references truncated]")
+                break
+            sections.append(text)
+            remaining -= len(encoded)
         return "\n".join(sections)
 
     def _run_checks(self, cancelled: Event) -> dict:

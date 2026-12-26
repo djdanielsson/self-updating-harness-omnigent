@@ -242,6 +242,82 @@ class CheckRunnerTests(unittest.TestCase):
                 ],
             )
 
+    def test_check_settings_configure_timeout_and_environment(self):
+        with TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            workspace = root / "workspace"
+            workspace.mkdir()
+            config = root / "config.toml"
+            config.write_text(
+                "[checks]\ntimeout = 0.05\nplan_timeout = 2\n"
+                '[checks.env]\nH2_TEST_MARKER = "configured"\n',
+                encoding="utf-8",
+            )
+            catalog = {
+                "fixture.environment": [
+                    sys.executable,
+                    "-c",
+                    (
+                        "import os; print(os.environ.get('H2_TEST_MARKER')); "
+                        "print(os.environ.get('HOME')); "
+                        "print(os.environ.get('H2_TEST_TOKEN'))"
+                    ),
+                ],
+                "fixture.sleep": [
+                    sys.executable,
+                    "-c",
+                    "import time; time.sleep(5)",
+                ],
+            }
+            environ = {
+                "H2_CONFIG": str(config),
+                "HOME": "/tmp/harness2-test-home",
+                "H2_TEST_TOKEN": "secret",
+            }
+            with patch.dict(os.environ, environ, clear=True):
+                receipts = engine.run_checks(
+                    ["fixture.environment"], catalog, workspace, include_output=True
+                )
+                output = receipts[0].pop("output")
+                self.assertIn("configured", output)
+                self.assertIn("/tmp/harness2-test-home", output)
+                self.assertNotIn("secret", output)
+                self.assertEqual(
+                    receipts,
+                    [{"name": "fixture.environment", "ok": True, "exit_code": 0}],
+                )
+                self.assertEqual(
+                    engine.run_checks(["fixture.sleep"], catalog, workspace),
+                    [{"name": "fixture.sleep", "ok": False, "exit_code": None}],
+                )
+
+    def test_invalid_check_config_is_reported(self):
+        with TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            workspace = root / "workspace"
+            workspace.mkdir()
+            config = root / "config.toml"
+            cases = (
+                ("[checks]\ntimeout = 0\n", "checks.timeout"),
+                ("[checks]\nplan_timeout = true\n", "checks.plan_timeout"),
+                ("[checks]\nenv = 1\n", "must be a table"),
+                ('[checks.env]\n"BAD NAME" = "x"\n', "invalid environment"),
+                ("[other]\nvalue = 1\n", "Expected optional"),
+            )
+            for content, message in cases:
+                with self.subTest(content=content):
+                    config.write_text(content, encoding="utf-8")
+                    with (
+                        patch.dict(os.environ, {"H2_CONFIG": str(config)}, clear=True),
+                        self.assertRaisesRegex(ValueError, message),
+                    ):
+                        engine.run_checks([], {}, workspace)
+            with (
+                patch.dict(os.environ, {"H2_CHECK_TIMEOUT": "0"}, clear=True),
+                self.assertRaisesRegex(ValueError, "H2_CHECK_TIMEOUT"),
+            ):
+                engine.run_checks([], {}, workspace)
+
     def test_whole_plan_validates_before_any_execution(self):
         with (
             TemporaryDirectory() as temporary,

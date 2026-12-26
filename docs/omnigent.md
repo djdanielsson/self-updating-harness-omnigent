@@ -41,11 +41,18 @@ To opt into a cap, set a budget in [the Harness² TOML file](../examples/harness
 ```toml
 [runtime]
 max_turns = 100
+
+[checks]
+timeout = 120
+plan_timeout = 600
+
+[checks.env]
+UV_CACHE_DIR = "/var/cache/uv"
 ```
 
 Save it to `${XDG_CONFIG_HOME:-$HOME/.config}/harness2/config.toml` or set `H2_CONFIG` to the file's path. For Omnigent containers, mount it in the runner and set `H2_CONFIG` there. Harness² reads it for the next request. `/status` in Terminal shows the effective budget.
 
-Omit `max_turns` and unset `H2_MAX_TURNS` to use the unlimited default. A configured cap must be a positive integer. `H2_MAX_TURNS` overrides the file, and `h2 tui --max-turns` or `h2 run --max-turns` takes precedence in standalone mode. Restart the standalone TUI after editing the file.
+Omit `max_turns` and unset `H2_MAX_TURNS` to use the unlimited default. A configured cap must be a positive integer. `H2_MAX_TURNS` overrides the file, and `h2 tui --max-turns` or `h2 run --max-turns` takes precedence in standalone mode. Restart the standalone TUI after editing the file. `[checks]` accepts positive `timeout` and `plan_timeout` seconds and an optional `env` table of strings; `H2_CHECK_TIMEOUT` and `H2_PLAN_TIMEOUT` override the file.
 
 ## Open the same conversation in Terminal
 

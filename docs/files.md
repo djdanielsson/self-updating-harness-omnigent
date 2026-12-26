@@ -1,6 +1,6 @@
 # Standalone workspace tools
 
-File paths are relative to the workspace. Use `.` to select the workspace root in listing, search, and Git tools. File reads and writes take normalized paths and support UTF-8 text up to 1 MiB. The file tools reject protected path components, symbolic links, hard-linked files, and special files.
+File paths are relative to the workspace. Use `.` to select the workspace root in listing, search, and Git tools. File reads and writes take normalized paths and support UTF-8 text up to 1 MiB. The file tools reject protected path components, symbolic-link files, hard-linked files, special files, and directory symlinks that leave the workspace or target protected names.
 
 | Tool | Use |
 | --- | --- |
@@ -26,4 +26,4 @@ Each successful file tool write saves a checkpoint. The standalone client can ke
 
 ## Workspace instructions
 
-Standalone sessions load `AGENTS.md` from the workspace root. Mention `@src/module.py` to include a bounded excerpt of the file and instruction files from its ancestor directories. The references share a size limit and instruction files take priority. Use quotes around paths containing spaces, such as `@"src/my module.py"`.
+Standalone sessions load `AGENTS.md` and `CLAUDE.md` from the workspace root. Mention `@src/module.py` to include a bounded excerpt of the file and instruction files from its ancestor directories. Instruction files are read in full before referenced excerpts, sharing a 64 KiB limit. Use quotes around paths containing spaces, such as `@"src/my module.py"`. Repositories can also keep skills and other checked-in guidance under `.agents`. Directory symlinks that stay inside the workspace resolve normally; symlinks that leave the workspace or target protected names are rejected.

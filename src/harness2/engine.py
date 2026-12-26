@@ -23,8 +23,8 @@ MAX_CATALOG = 128
 MAX_PATHS = 10_000
 MAX_PATH_LENGTH = 4096
 MAX_STATUS_BYTES = 4 * 1024 * 1024
-CHECK_TIMEOUT = 30
-PLAN_TIMEOUT = 120
+CHECK_TIMEOUT = 120
+PLAN_TIMEOUT = 600
 MAX_COMPONENTS = 16
 HOOK_TOOLS = frozenset(
     {
@@ -430,10 +430,18 @@ def validate_catalog(catalog: dict[str, list[str]]) -> None:
             raise ValueError(f"catalog executable is empty for check: {name}")
 
 
-def _run_check(command, directory, timeout, cancelled, capture):
+def _run_check(command, directory, timeout, cancelled, capture, env=None):
     from .process import execute
 
-    return execute(command, directory, timeout, cancelled, capture=capture, limit=4096)
+    return execute(
+        command,
+        directory,
+        timeout,
+        cancelled,
+        capture=capture,
+        limit=4096,
+        env=env,
+    )
 
 
 def run_checks(
@@ -456,12 +464,24 @@ def run_checks(
             raise ValueError(f"duplicate check in plan: {name}")
         seen.add(name)
     directory = workspace_directory(workspace)
-    deadline = monotonic() + PLAN_TIMEOUT
+    from .config import check_settings
+
+    check_timeout, plan_timeout, extra_env = check_settings(
+        timeout=CHECK_TIMEOUT, plan_timeout=PLAN_TIMEOUT
+    )
+    deadline = monotonic() + plan_timeout
     receipts = []
     for name in names:
-        timeout = min(CHECK_TIMEOUT, deadline - monotonic())
+        timeout = min(check_timeout, deadline - monotonic())
         exit_code, output = (
-            _run_check(catalog[name], directory, timeout, cancelled, include_output)
+            _run_check(
+                catalog[name],
+                directory,
+                timeout,
+                cancelled,
+                include_output,
+                env=extra_env,
+            )
             if timeout > 0 and not (cancelled and cancelled.is_set())
             else (None, "Plan deadline reached")
         )
